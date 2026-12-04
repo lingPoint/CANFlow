@@ -1,6 +1,6 @@
 ![CANFlow Logo](img/canflow-logo.svg)
 
-# CANFlow v3.1.3
+# CANFlow v3.1.4
 
 CANFlow 是 Windows 桌面 CAN / CAN FD 离线分析工具。多份记录可在独立窗口中对照，多段 BLF 可在同一窗口串联回放；录制工具继续采集时，也可以回看已保存的历史文件。
 
