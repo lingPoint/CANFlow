@@ -12,6 +12,7 @@
 
 pub mod blf;
 pub mod dbc;
+pub mod decode;
 pub mod demo;
 pub mod error;
 pub mod project;

@@ -13,3 +13,4 @@ path = "src/main.rs"
 [dependencies]
 canflow-core = { path = "../canflow-core" }
 gpui = "0.2.2"
+rfd = "0.15"

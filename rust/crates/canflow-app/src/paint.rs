@@ -3,7 +3,17 @@
 //! Step curves, gap hatching, a min–max band and the navigator window are drawn
 //! with GPUI paths. This is not the Argus renderer and does not use a chart crate.
 
-use canflow_core::waveform::{merge_buckets, step_segments, Gap, Sample, TimeRange};
+use canflow_core::waveform::{
+    axis_span, merge_buckets, pad_axis, step_segments, Gap, Sample, TimeRange,
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct DrawnBand {
+    pub t0: f64,
+    pub t1: f64,
+    pub low: f64,
+    pub high: f64,
+}
 use gpui::{point, px, quad, Bounds, Hsla, PathBuilder, Pixels, Point, Window};
 
 pub fn paint_series(
@@ -15,6 +25,7 @@ pub fn paint_series(
     playhead: f64,
     show_band: bool,
     measures: [Option<f64>; 2],
+    bands: &[DrawnBand],
     color: Hsla,
 ) {
     if view.span() <= 0.0 || bounds.size.width <= px(0.0) || bounds.size.height <= px(0.0) {
@@ -25,7 +36,7 @@ pub fn paint_series(
         .copied()
         .filter(|sample| sample.t >= view.start - view.span() && sample.t <= view.end + view.span())
         .collect::<Vec<_>>();
-    let (low, high) = value_span(&visible, view);
+    let (low, high) = axis_span(samples, gaps, view);
     for gap in gaps {
         if gap.end > view.start && gap.start < view.end {
             hatch(bounds, window, view, *gap);
@@ -42,45 +53,55 @@ pub fn paint_series(
         );
     }
     let segments = step_segments(&visible, gaps);
-    for segment in &segments {
-        let in_view: Vec<Sample> = segment
-            .vertices
-            .iter()
-            .map(|(t, value)| Sample {
-                t: *t,
-                value: *value,
-            })
-            .collect();
-        // Bands use the underlying samples, not the staircase corners.
-        let _ = in_view;
-    }
-    let band_source: Vec<Sample> = samples
-        .iter()
-        .copied()
-        .filter(|sample| view.contains(sample.t))
-        .collect();
-    if show_band && band_source.len() > 80 {
-        for bucket in merge_buckets(&band_source, view, 72) {
-            if bucket.high <= bucket.low {
-                continue;
-            }
-            let next = band_source
+    if show_band {
+        if bands.is_empty() {
+            let band_source: Vec<Sample> = samples
                 .iter()
-                .find(|sample| sample.t > bucket.t)
-                .map(|sample| sample.t)
-                .unwrap_or(view.end);
-            fill_rect(
-                bounds,
-                window,
-                view,
-                low,
-                high,
-                bucket.t,
-                next,
-                bucket.low,
-                bucket.high,
-                with_alpha(color, 0.22),
-            );
+                .copied()
+                .filter(|sample| view.contains(sample.t))
+                .collect();
+            if band_source.len() > 80 {
+                for bucket in merge_buckets(&band_source, view, 72) {
+                    if bucket.high <= bucket.low {
+                        continue;
+                    }
+                    let next = band_source
+                        .iter()
+                        .find(|sample| sample.t > bucket.t)
+                        .map(|sample| sample.t)
+                        .unwrap_or(view.end);
+                    fill_rect(
+                        bounds,
+                        window,
+                        view,
+                        low,
+                        high,
+                        bucket.t,
+                        next,
+                        bucket.low,
+                        bucket.high,
+                        with_alpha(color, 0.22),
+                    );
+                }
+            }
+        } else {
+            for band in bands {
+                if band.high <= band.low || band.t1 <= band.t0 {
+                    continue;
+                }
+                fill_rect(
+                    bounds,
+                    window,
+                    view,
+                    low,
+                    high,
+                    band.t0,
+                    band.t1,
+                    band.low,
+                    band.high,
+                    with_alpha(color, 0.22),
+                );
+            }
         }
     }
     for segment in &segments {
@@ -161,7 +182,7 @@ pub fn paint_navigator(
             .iter()
             .map(|bucket| bucket.high)
             .fold(f64::NEG_INFINITY, f64::max);
-        (low, high)
+        pad_axis(low, high)
     };
     let mut vertices = Vec::new();
     for bucket in &buckets {
@@ -214,26 +235,6 @@ pub fn x_fraction(bounds: Bounds<Pixels>, position: Point<Pixels>) -> Option<f32
     Some(fraction.clamp(0.0, 1.0))
 }
 
-fn value_span(samples: &[Sample], view: TimeRange) -> (f64, f64) {
-    let mut low = f64::INFINITY;
-    let mut high = f64::NEG_INFINITY;
-    for sample in samples {
-        if sample.t < view.start || sample.t > view.end {
-            continue;
-        }
-        low = low.min(sample.value);
-        high = high.max(sample.value);
-    }
-    if !low.is_finite() || !high.is_finite() {
-        return (0.0, 1.0);
-    }
-    if (high - low).abs() < 1e-9 {
-        return (low - 1.0, high + 1.0);
-    }
-    let pad = (high - low) * 0.12;
-    (low - pad, high + pad)
-}
-
 fn vertical_ticks(view: TimeRange, count: usize) -> Vec<f64> {
     canflow_core::waveform::even_ticks(view, count)
         .into_iter()
@@ -248,7 +249,12 @@ fn x_at(bounds: Bounds<Pixels>, view: TimeRange, timestamp: f64) -> Pixels {
 }
 
 fn y_at(bounds: Bounds<Pixels>, low: f64, high: f64, value: f64) -> Pixels {
-    let fraction = ((value - low) / (high - low)) as f32;
+    let span = high - low;
+    let fraction = if span.abs() < 1e-9 {
+        0.5
+    } else {
+        ((value - low) / span) as f32
+    };
     bounds.origin.y + bounds.size.height * (1.0 - fraction.clamp(0.0, 1.0))
 }
 

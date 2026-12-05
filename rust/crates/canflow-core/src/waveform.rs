@@ -270,6 +270,47 @@ fn clamp_span(domain: TimeRange, mut start: f64, mut end: f64) -> TimeRange {
     TimeRange { start, end }
 }
 
+/// Vertical scale for a step chart.
+///
+/// Samples inside the viewport count, and so does the value held across it when
+/// the nearest samples sit just outside. A constant trace is padded so the
+/// curve is not divided by zero.
+pub fn axis_span(samples: &[Sample], gaps: &[Gap], view: TimeRange) -> (f64, f64) {
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    let mut consider = |value: f64| {
+        if value.is_finite() {
+            low = low.min(value);
+            high = high.max(value);
+        }
+    };
+    if let Some(value) = value_at(samples, gaps, view.start) {
+        consider(value);
+    }
+    for sample in samples {
+        if sample.t >= view.start && sample.t <= view.end {
+            consider(sample.value);
+        }
+    }
+    if view.end > view.start {
+        if let Some(value) = value_at(samples, gaps, view.end) {
+            consider(value);
+        }
+    }
+    pad_axis(low, high)
+}
+
+pub fn pad_axis(low: f64, high: f64) -> (f64, f64) {
+    if !low.is_finite() || !high.is_finite() {
+        return (0.0, 1.0);
+    }
+    if (high - low).abs() < 1e-9 {
+        return (low - 1.0, high + 1.0);
+    }
+    let pad = (high - low) * 0.12;
+    (low - pad, high + pad)
+}
+
 pub fn even_ticks(range: TimeRange, count: usize) -> Vec<f64> {
     if count == 0 || range.end <= range.start {
         return Vec::new();
@@ -390,5 +431,19 @@ mod tests {
         );
         assert!((window.left - 0.25).abs() < 1e-9);
         assert!((window.width - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn held_value_sets_the_scale_when_the_viewport_has_no_sample() {
+        let samples = [sample(0.0, 1000.0), sample(10.0, 1000.0)];
+        let view = TimeRange {
+            start: 4.0,
+            end: 6.0,
+        };
+        let (low, high) = axis_span(&samples, &[], view);
+        assert!(low < 1000.0 && high > 1000.0, "{low}..{high}");
+        assert!((high - low) > 1.0);
+        let (flat_low, flat_high) = pad_axis(5.0, 5.0);
+        assert_eq!((flat_low, flat_high), (4.0, 6.0));
     }
 }

@@ -1,0 +1,467 @@
+//! One analysis session: BLF sequence, DBC mapping, sample store, and decode job.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+
+use canflow_core::dbc::{saved_fingerprint_accepts, DatabaseSet};
+use canflow_core::decode::{DecodeJob, DecodeRequest};
+use canflow_core::project::{
+    self, dbc_reference_for, resolve_dbc, DbcReference, ProjectDocument, SignalGroup,
+    SignalReference,
+};
+use canflow_core::replay::ReplayPlan;
+use canflow_core::signal::SignalKey;
+use canflow_core::store::{PlotPoint, SampleStore};
+use canflow_core::waveform::{Gap, Sample, TimeRange};
+
+static STORE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug)]
+pub struct Band {
+    pub t0: f64,
+    pub t1: f64,
+    pub low: f64,
+    pub high: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct SeriesSlice {
+    pub key: SignalKey,
+    pub unit: String,
+    pub samples: Vec<Sample>,
+    pub bands: Vec<Band>,
+}
+
+pub struct CaptureSession {
+    pub blf: Vec<PathBuf>,
+    pub dbc_files: BTreeMap<u16, PathBuf>,
+    pub databases: Option<DatabaseSet>,
+    pub signal_refs: Vec<SignalReference>,
+    pub available: Vec<SignalKey>,
+    pub project_path: Option<PathBuf>,
+    project: ProjectDocument,
+    pub plan: Option<ReplayPlan>,
+    store_path: PathBuf,
+    reader: Option<SampleStore>,
+    job: Option<DecodeJob>,
+    pub note: String,
+    cached_view: Option<TimeRange>,
+    cached_samples: u64,
+    pub series: Vec<SeriesSlice>,
+    pub overview: Vec<Sample>,
+}
+
+impl CaptureSession {
+    pub fn new() -> Self {
+        let seq = STORE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let store_path =
+            std::env::temp_dir().join(format!("canflow-m2-{}-{seq}.sqlite", std::process::id()));
+        Self {
+            blf: Vec::new(),
+            dbc_files: BTreeMap::new(),
+            databases: None,
+            signal_refs: Vec::new(),
+            available: Vec::new(),
+            project_path: None,
+            project: ProjectDocument::empty(),
+            plan: None,
+            store_path,
+            reader: None,
+            job: None,
+            note: String::new(),
+            cached_view: None,
+            cached_samples: u64::MAX,
+            series: Vec::new(),
+            overview: Vec::new(),
+        }
+    }
+
+    pub fn has_blf(&self) -> bool {
+        !self.blf.is_empty()
+    }
+
+    pub fn active_keys(&self) -> Vec<SignalKey> {
+        let Some(databases) = &self.databases else {
+            return Vec::new();
+        };
+        self.signal_refs
+            .iter()
+            .filter(|reference| {
+                matches!(
+                    databases.classify(&reference.key, reference.fingerprint.as_deref()),
+                    canflow_core::dbc::SignalStatus::Resolved { .. }
+                )
+            })
+            .map(|reference| reference.key.clone())
+            .collect()
+    }
+
+    pub fn gaps(&self) -> Vec<Gap> {
+        self.plan
+            .as_ref()
+            .map(|plan| {
+                plan.gaps
+                    .iter()
+                    .map(|gap| Gap {
+                        start: gap.start,
+                        end: gap.end,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn domain(&self) -> Option<TimeRange> {
+        self.plan.as_ref().and_then(|plan| plan.domain())
+    }
+
+    pub fn set_blf(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+        if paths.is_empty() {
+            return Err("请选择至少一个 BLF 文件".into());
+        }
+        let plan = canflow_core::replay::prepare_sequence(&paths).map_err(|err| err.to_string())?;
+        self.blf = plan.files.iter().map(|file| file.path.clone()).collect();
+        self.plan = Some(plan);
+        self.note = format!("已载入 {} 个 BLF", self.blf.len());
+        self.restart_decode();
+        Ok(())
+    }
+
+    pub fn set_dbc(&mut self, channel: u16, path: &Path) -> Result<(), String> {
+        self.dbc_files.insert(channel, path.to_path_buf());
+        self.reload_databases()?;
+        if self.active_keys().is_empty() {
+            self.select_first(3);
+        }
+        self.note = format!("通道 {channel} 已配置 DBC");
+        self.restart_decode();
+        Ok(())
+    }
+
+    pub fn toggle_signal(&mut self, key: &SignalKey) {
+        if let Some(index) = self
+            .signal_refs
+            .iter()
+            .position(|reference| &reference.key == key)
+        {
+            self.signal_refs.remove(index);
+            self.note = format!("已隐藏 {}", key.name);
+        } else {
+            let fingerprint = self
+                .databases
+                .as_ref()
+                .and_then(|databases| databases.fingerprint(key));
+            self.signal_refs
+                .push(SignalReference::new(key.clone(), fingerprint));
+            self.note = format!("已选择 {}", key.name);
+        }
+        self.cached_view = None;
+        self.restart_decode();
+    }
+
+    pub fn open_project(&mut self, path: &Path) -> Result<(), String> {
+        let document = project::load_project(path).map_err(|err| err.to_string())?;
+        self.project_path = Some(path.to_path_buf());
+        self.project = document.clone();
+        self.dbc_files.clear();
+        let mut missing = Vec::new();
+        let mut changed = Vec::new();
+        for reference in &document.mappings {
+            match resolve_dbc(reference, path).map_err(|err| err.to_string())? {
+                resolved if resolved.path.is_some() => {
+                    let dbc = resolved.path.unwrap();
+                    if resolved.sha256_differs {
+                        changed.push(reference.channel);
+                    }
+                    self.dbc_files.insert(reference.channel, dbc);
+                }
+                _ => missing.push(reference.channel),
+            }
+        }
+        self.signal_refs = document.selected.clone();
+        self.reload_databases()?;
+        self.note = if missing.is_empty() && changed.is_empty() {
+            format!("已打开项目 {}", path.display())
+        } else {
+            format!(
+                "已打开项目。缺失通道 {:?}，内容变化通道 {:?}",
+                missing, changed
+            )
+        };
+        self.restart_decode();
+        Ok(())
+    }
+
+    pub fn save_project(&mut self, path: &Path) -> Result<(), String> {
+        let mappings = self.mapping_refs(path)?;
+        let selected = self.selection_refs();
+        self.project.set_mappings(mappings);
+        self.project.set_selected(selected);
+        project::save_project(path, &self.project).map_err(|err| err.to_string())?;
+        self.project_path = Some(path.to_path_buf());
+        self.note = format!("已保存 {}", path.display());
+        Ok(())
+    }
+
+    pub fn import_group(&mut self, path: &Path) -> Result<(), String> {
+        let group = project::load_signal_group(path).map_err(|err| err.to_string())?;
+        let mut added = 0;
+        for reference in group.signals {
+            if self
+                .signal_refs
+                .iter()
+                .any(|have| have.key == reference.key)
+            {
+                continue;
+            }
+            self.signal_refs.push(reference);
+            added += 1;
+        }
+        self.note = format!("已追加信号组，新增 {added} 个");
+        self.cached_view = None;
+        self.restart_decode();
+        Ok(())
+    }
+
+    pub fn export_group(&self, path: &Path, name: &str) -> Result<(), String> {
+        let group = SignalGroup::new(name, self.selection_refs());
+        project::save_signal_group(path, &group).map_err(|err| err.to_string())
+    }
+
+    /// Poll the decode thread. Returns true when the chart cache should refresh.
+    pub fn poll(&mut self) -> bool {
+        let Some(job) = &self.job else {
+            return false;
+        };
+        let progress = job.progress();
+        if let Some(plan) = progress.plan.clone() {
+            if self.plan.as_ref().map(|have| have.files.len()) != Some(plan.files.len())
+                || self.plan.is_none()
+            {
+                self.plan = Some(plan);
+            }
+        }
+        if let Some(error) = progress.error.clone() {
+            self.note = error;
+        } else if !progress.done {
+            self.note = format!("解码中 · {} 个样本", progress.samples);
+        } else if progress.cancelled {
+            self.note = format!("解码已停止 · {} 个样本", progress.samples);
+        } else if progress.samples > 0 {
+            self.note = format!("解码完成 · {} 个样本", progress.samples);
+        }
+        let changed = progress.samples != self.cached_samples || progress.done;
+        if progress.done {
+            self.job = None;
+        }
+        if progress.samples > 0 {
+            self.ensure_reader();
+        }
+        changed
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.job.is_some()
+    }
+
+    pub fn stop_decode(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.detach();
+            self.note = "已请求停止解码".into();
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.cached_view = None;
+    }
+
+    pub fn refresh(&mut self, view: TimeRange) {
+        let generation = self
+            .job
+            .as_ref()
+            .map(|job| job.progress().samples)
+            .unwrap_or(self.cached_samples);
+        if self.cached_view == Some(view)
+            && generation == self.cached_samples
+            && !self.series.is_empty()
+        {
+            return;
+        }
+        self.ensure_reader();
+        let Some(reader) = &self.reader else {
+            self.series.clear();
+            return;
+        };
+        let keys = self.active_keys();
+        let mut series = Vec::new();
+        for key in keys {
+            let points = reader
+                .plot_points(&key.storage_key(), view.start, view.end, 900)
+                .unwrap_or_default();
+            series.push(SeriesSlice {
+                unit: self
+                    .databases
+                    .as_ref()
+                    .map(|databases| databases.unit(&key))
+                    .unwrap_or_default(),
+                samples: points
+                    .iter()
+                    .map(|point| Sample {
+                        t: point.timestamp,
+                        value: point.sample,
+                    })
+                    .collect(),
+                bands: bands_from(&points),
+                key,
+            });
+        }
+        self.series = series;
+        if let Some(domain) = self.domain() {
+            if let Some(key) = self.series.first().map(|series| series.key.clone()) {
+                let overview = reader
+                    .plot_points(&key.storage_key(), domain.start, domain.end, 160)
+                    .unwrap_or_default();
+                self.overview = overview
+                    .into_iter()
+                    .map(|point| Sample {
+                        t: point.timestamp,
+                        value: point.sample,
+                    })
+                    .collect();
+            }
+        }
+        self.cached_view = Some(view);
+        self.cached_samples = generation;
+    }
+
+    fn select_first(&mut self, count: usize) {
+        let Some(databases) = &self.databases else {
+            return;
+        };
+        for key in self.available.iter().take(count) {
+            let fingerprint = databases.fingerprint(key);
+            self.signal_refs
+                .push(SignalReference::new(key.clone(), fingerprint));
+        }
+    }
+
+    fn reload_databases(&mut self) -> Result<(), String> {
+        if self.dbc_files.is_empty() {
+            self.databases = None;
+            self.available.clear();
+            return Ok(());
+        }
+        let mapping: Vec<(u16, &Path)> = self
+            .dbc_files
+            .iter()
+            .map(|(channel, path)| (*channel, path.as_path()))
+            .collect();
+        let databases = DatabaseSet::load(&mapping).map_err(|err| err.to_string())?;
+        self.available = databases.available();
+        self.databases = Some(databases);
+        Ok(())
+    }
+
+    fn restart_decode(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.detach();
+        }
+        self.cached_view = None;
+        self.reader = None;
+        let _ = std::fs::remove_file(&self.store_path);
+        let _ = std::fs::remove_file(sidecar(&self.store_path, "-wal"));
+        let _ = std::fs::remove_file(sidecar(&self.store_path, "-shm"));
+        let Some(databases) = self.databases.clone() else {
+            return;
+        };
+        let signals = self.active_keys();
+        if self.blf.is_empty() || signals.is_empty() {
+            return;
+        }
+        self.job = Some(DecodeJob::spawn(DecodeRequest {
+            blf: self.blf.clone(),
+            databases,
+            signals,
+            store_path: self.store_path.clone(),
+        }));
+        self.cached_samples = 0;
+    }
+
+    fn ensure_reader(&mut self) {
+        if self.reader.is_some() || !self.store_path.is_file() {
+            return;
+        }
+        self.reader = SampleStore::open(&self.store_path).ok();
+    }
+
+    fn mapping_refs(&self, project_path: &Path) -> Result<Vec<DbcReference>, String> {
+        let mut mappings = Vec::new();
+        for (channel, path) in &self.dbc_files {
+            mappings.push(
+                dbc_reference_for(*channel, path, project_path).map_err(|err| err.to_string())?,
+            );
+        }
+        for old in &self.project.mappings {
+            if !self.dbc_files.contains_key(&old.channel) {
+                mappings.push(old.clone());
+            }
+        }
+        mappings.sort_by_key(|item| item.channel);
+        Ok(mappings)
+    }
+
+    fn selection_refs(&self) -> Vec<SignalReference> {
+        self.signal_refs
+            .iter()
+            .map(|reference| {
+                let current = self
+                    .databases
+                    .as_ref()
+                    .and_then(|databases| databases.fingerprint(&reference.key));
+                match current {
+                    Some(fingerprint)
+                        if saved_fingerprint_accepts(
+                            reference.fingerprint.as_deref(),
+                            &fingerprint,
+                        ) =>
+                    {
+                        reference.clone().with_fingerprint(Some(fingerprint))
+                    }
+                    _ => reference.clone(),
+                }
+            })
+            .collect()
+    }
+}
+
+impl Drop for CaptureSession {
+    fn drop(&mut self) {
+        self.job.take();
+        self.reader.take();
+        let _ = std::fs::remove_file(&self.store_path);
+        let _ = std::fs::remove_file(sidecar(&self.store_path, "-wal"));
+        let _ = std::fs::remove_file(sidecar(&self.store_path, "-shm"));
+    }
+}
+
+fn bands_from(points: &[PlotPoint]) -> Vec<Band> {
+    let mut bands = Vec::new();
+    for pair in points.windows(2) {
+        if pair[0].high > pair[0].low {
+            bands.push(Band {
+                t0: pair[0].timestamp,
+                t1: pair[1].timestamp,
+                low: pair[0].low,
+                high: pair[0].high,
+            });
+        }
+    }
+    bands
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    path.with_file_name(name)
+}

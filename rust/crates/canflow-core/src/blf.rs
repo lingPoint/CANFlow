@@ -5,9 +5,12 @@
 //! span so a later viewport read can skip containers that cannot overlap.
 //! Objects split across containers make the index incomplete; the sequential
 //! read stays authoritative, the same rule as the Python 3.1.4 index.
+//! Building the index and reading a time range seek to each container; they do
+//! not keep the whole file in memory. A reused index is valid only while the
+//! file's length, inode, and timestamps still match.
 
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use autors_blf::file::BlfFile;
@@ -57,9 +60,21 @@ pub struct ContainerEntry {
     pub high: f64,
 }
 
+/// Identity of the BLF the index was built from.
+///
+/// Length alone is not enough: a same-sized rewrite would keep stale time
+/// spans. This matches the Python 3.1.4 check of size, mtime, ctime, and inode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileSignature {
+    pub len: u64,
+    pub mtime_ns: i128,
+    pub ctime_ns: i128,
+    pub inode: u64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ContainerIndex {
-    pub file_len: u64,
+    pub signature: FileSignature,
     /// False when a container could not be decoded on its own.
     pub reliable: bool,
     pub entries: Vec<ContainerEntry>,
@@ -78,68 +93,75 @@ pub fn read_frames(path: &Path) -> Result<Vec<RecordedFrame>> {
 }
 
 pub fn index_containers(path: &Path) -> Result<ContainerIndex> {
-    let bytes = std::fs::read(path)?;
-    if bytes.len() < 8 || &bytes[0..4] != b"LOGG" {
-        return Err(Error::message(format!("{}: 不是 BLF 文件", path.display())));
-    }
-    let header = read_header(&bytes)?;
-    let origin = header_origin(&header);
-    let header_size = header.header_size as usize;
+    let signature = file_signature(path)?;
+    let mut file = File::open(path)?;
+    let (origin, header_size) = read_file_origin(&mut file)?;
     let mut offset = header_size;
     let mut entries = Vec::new();
     let mut reliable = true;
-    while offset < bytes.len() {
-        if bytes[offset..].iter().all(|byte| *byte == 0) {
-            break;
-        }
-        if offset + 16 > bytes.len() {
+    while offset + 16 <= signature.len {
+        let mut base_buf = [0u8; 16];
+        if read_exact_at(&mut file, offset, &mut base_buf).is_err() {
             reliable = false;
             break;
         }
-        let base = match ObjBase::parse(&bytes[offset..], offset as u64) {
-            Ok(base) => base,
+        if base_buf.iter().all(|byte| *byte == 0) {
+            break;
+        }
+        let base = match ObjBase::parse(&base_buf, offset) {
+            Ok(base) if base.signature == *b"LOBJ" => base,
+            _ => {
+                reliable = false;
+                break;
+            }
+        };
+        let size = u64::from(base.object_size);
+        let header_len = u64::from(base.header_size);
+        if size < 16 || header_len < 16 || header_len > size || offset + size > signature.len {
+            reliable = false;
+            break;
+        }
+        let mut header_buf = vec![0u8; header_len as usize];
+        if read_exact_at(&mut file, offset, &mut header_buf).is_err() {
+            reliable = false;
+            break;
+        }
+        let object_header = match LObj::parse(&header_buf, offset) {
+            Ok(header) => header,
             Err(_) => {
                 reliable = false;
                 break;
             }
         };
-        if base.signature != *b"LOBJ" {
-            reliable = false;
-            break;
-        }
-        let size = base.object_size as usize;
-        if size < 16 || offset + size > bytes.len() {
-            reliable = false;
-            break;
-        }
-        let object = &bytes[offset..offset + size];
-        let header = LObj::parse(object, offset as u64).map_err(display_error)?;
-        let end = offset + size + header.padding() as usize;
-        if end > bytes.len() {
+        let end = offset + size + u64::from(object_header.padding());
+        if end > signature.len {
             reliable = false;
             break;
         }
         if base.object_type() == Some(ObjectType::LogContainer) {
-            match container_frames(object, origin) {
+            let mut object = vec![0u8; size as usize];
+            if read_exact_at(&mut file, offset, &mut object).is_err() {
+                reliable = false;
+                break;
+            }
+            match container_frames(&object, origin) {
                 Ok(frames) => {
                     if let Some((low, high)) = span_of(&frames) {
                         entries.push(ContainerEntry {
-                            start: offset as u64,
-                            end: end as u64,
+                            start: offset,
+                            end,
                             low,
                             high,
                         });
                     }
                 }
-                Err(_) => {
-                    reliable = false;
-                }
+                Err(_) => reliable = false,
             }
         }
         offset = end;
     }
     Ok(ContainerIndex {
-        file_len: bytes.len() as u64,
+        signature,
         reliable,
         entries,
     })
@@ -153,32 +175,43 @@ impl ContainerIndex {
     }
 
     /// Decode only containers whose time span meets `[start, end]`.
+    ///
+    /// Each selected object is read from its file offset. A changed file, even
+    /// one with the same length, returns [`IndexedRead::Incomplete`].
     pub fn read_range(&self, path: &Path, start: f64, end: f64) -> Result<IndexedRead> {
-        let meta = std::fs::metadata(path)?;
-        if meta.len() != self.file_len || !self.reliable {
+        let signature = match file_signature(path) {
+            Ok(signature) => signature,
+            Err(_) => return Ok(IndexedRead::Incomplete),
+        };
+        if signature != self.signature || !self.reliable {
             return Ok(IndexedRead::Incomplete);
         }
-        let bytes = std::fs::read(path)?;
-        let header = read_header(&bytes)?;
-        let origin = header_origin(&header);
+        let mut file = File::open(path)?;
+        let (origin, _) = match read_file_origin(&mut file) {
+            Ok(origin) => origin,
+            Err(_) => return Ok(IndexedRead::Incomplete),
+        };
         let mut frames = Vec::new();
         for entry in self.overlapping(start, end) {
-            let start_at = entry.start as usize;
-            let object_end = entry.end as usize;
-            if object_end > bytes.len() || start_at >= bytes.len() {
+            if entry.start + 12 > signature.len || entry.end > signature.len {
                 return Ok(IndexedRead::Incomplete);
             }
-            let object_size = u32::from_le_bytes(
-                bytes[start_at + 8..start_at + 12]
-                    .try_into()
-                    .map_err(|_| Error::message("BLF 对象长度无效"))?,
-            ) as usize;
-            let object_end = start_at + object_size;
-            if object_end > bytes.len() {
+            let mut size_buf = [0u8; 4];
+            if read_exact_at(&mut file, entry.start + 8, &mut size_buf).is_err() {
                 return Ok(IndexedRead::Incomplete);
             }
-            let chunk = container_frames(&bytes[start_at..object_end], origin)
-                .map_err(|_| Error::message("容器索引无法独立解码"))?;
+            let object_size = u64::from(u32::from_le_bytes(size_buf));
+            if object_size < 16 || entry.start + object_size > signature.len {
+                return Ok(IndexedRead::Incomplete);
+            }
+            let mut object = vec![0u8; object_size as usize];
+            if read_exact_at(&mut file, entry.start, &mut object).is_err() {
+                return Ok(IndexedRead::Incomplete);
+            }
+            let chunk = match container_frames(&object, origin) {
+                Ok(chunk) => chunk,
+                Err(_) => return Ok(IndexedRead::Incomplete),
+            };
             frames.extend(
                 chunk
                     .into_iter()
@@ -460,6 +493,63 @@ fn inflate_container(object: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
+fn file_signature(path: &Path) -> Result<FileSignature> {
+    let meta = std::fs::metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        return Ok(FileSignature {
+            len: meta.len(),
+            mtime_ns: unix_ns(meta.mtime(), meta.mtime_nsec()),
+            ctime_ns: unix_ns(meta.ctime(), meta.ctime_nsec()),
+            inode: meta.ino(),
+        });
+    }
+    #[cfg(not(unix))]
+    {
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos() as i128)
+            .unwrap_or(0);
+        Ok(FileSignature {
+            len: meta.len(),
+            mtime_ns: modified,
+            ctime_ns: modified,
+            inode: 0,
+        })
+    }
+}
+
+fn unix_ns(seconds: i64, nanos: i64) -> i128 {
+    seconds as i128 * 1_000_000_000 + i128::from(nanos)
+}
+
+fn read_exact_at(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<()> {
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(buf)?;
+    Ok(())
+}
+
+fn read_file_origin(file: &mut File) -> Result<(f64, u64)> {
+    let mut prefix = [0u8; 8];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut prefix)?;
+    if &prefix[..4] != b"LOGG" {
+        return Err(Error::message("不是 BLF 文件"));
+    }
+    let header_size = u32::from_le_bytes(prefix[4..8].try_into().unwrap()) as usize;
+    if !(72..=1_048_576).contains(&header_size) {
+        return Err(Error::message("BLF 文件头长度无效"));
+    }
+    let mut header_bytes = vec![0u8; header_size];
+    header_bytes[..8].copy_from_slice(&prefix);
+    file.read_exact(&mut header_bytes[8..])?;
+    let header = read_header(&header_bytes)?;
+    Ok((header_origin(&header), header_size as u64))
+}
+
 fn read_header(bytes: &[u8]) -> Result<Header> {
     if bytes.len() < 8 {
         return Err(Error::message("BLF 文件过短"));
@@ -625,6 +715,41 @@ mod tests {
         assert_eq!(got, expect);
         assert_eq!(got.len(), 1);
         assert!(got.len() < full.len());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn same_length_rewrite_invalidates_the_index() {
+        let path = temp_path("rewrite");
+        write_log_file(
+            &path,
+            start(),
+            &[FrameDraft {
+                offset_ns: 1_000_000_000,
+                channel: 0,
+                id: 0x10,
+                extended: false,
+                fd: false,
+                remote: false,
+                data: vec![1, 2, 3, 4],
+            }],
+            false,
+            None,
+        )
+        .unwrap();
+        let index = index_containers(&path).unwrap();
+        assert!(index.reliable);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let flip = bytes.len() / 2;
+        bytes[flip] ^= 0x5a;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), index.signature.len);
+        assert_ne!(file_signature(&path).unwrap(), index.signature);
+        assert!(matches!(
+            index.read_range(&path, 0.0, f64::MAX).unwrap(),
+            IndexedRead::Incomplete
+        ));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

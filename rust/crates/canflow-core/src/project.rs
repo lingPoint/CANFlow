@@ -31,6 +31,39 @@ impl SignalReference {
             extra: Map::new(),
         }
     }
+
+    pub fn with_fingerprint(mut self, fingerprint: Option<String>) -> Self {
+        self.fingerprint = fingerprint;
+        self
+    }
+}
+
+impl ProjectDocument {
+    pub fn empty() -> Self {
+        Self {
+            mappings: Vec::new(),
+            selected: Vec::new(),
+            extra: Map::new(),
+        }
+    }
+
+    pub fn set_mappings(&mut self, mappings: Vec<DbcReference>) {
+        self.mappings = mappings;
+    }
+
+    pub fn set_selected(&mut self, selected: Vec<SignalReference>) {
+        self.selected = selected;
+    }
+}
+
+impl SignalGroup {
+    pub fn new(name: impl Into<String>, signals: Vec<SignalReference>) -> Self {
+        Self {
+            name: name.into(),
+            signals,
+            extra: Map::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

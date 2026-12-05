@@ -21,7 +21,15 @@ cargo run -p canflow-app
 
 Linux 上 GPUI 0.2.2 经过 `zed-async-tar` 依赖 `xattr 0.2.3`，而后者仍使用 `libc` 0.2.190 起已删除的 `ENOATTR`。`Cargo.lock` 因此把 `libc` 固定在 0.2.189、`mio` 固定在 1.2.4。在 GPUI 这条依赖链更新之前，不要单独升这两个版本。
 
-`cargo run -p canflow-app` 打开一个分析窗口，数据是核心生成的合成轨迹（发动机转速、车速、冷却液温度），不是客户 BLF。
+`cargo run -p canflow-app` 打开两个独立分析窗口。没有文件时使用合成轨迹。打开真实记录：
+
+```bash
+cargo run -p canflow-app -- --blf 记录.blf --dbc 0:数据库.dbc
+cargo run -p canflow-app -- --project 工程.canflow.json --blf 记录.blf
+cargo run -p canflow-app -- --help
+```
+
+窗口里也可以「导入 BLF」「配置 DBC」「打开/保存项目」「导入/导出信号组」。文件对话框走系统选择器；没有图形对话框时用上面的命令行。
 
 ## 本里程碑已经做了什么
 
@@ -32,15 +40,19 @@ Linux 上 GPUI 0.2.2 经过 `zed-async-tar` 依赖 `xattr 0.2.3`，而后者仍�
   - **SQLite**：`rusqlite`（bundled）+ WAL + `synchronous=NORMAL`。表结构沿用 3.1.4：`samples`、`overview_config`、两级 `overview`。游标用原始样本，宽视野用 min/max 桶。
   - **回放计划**：按首帧时间排序，拒绝时间重叠，保留文件之间的空隙，不写合并文件。传输状态有播放、暂停、停止、跳转，以及「新选信号优先补当前视野」的 backfill 描述。
   - **工程与信号组**：读写 schema_version 1 的 `.canflow.json` / `.canflow-signals.json`。未知字段原样保留。版本不是 1 就报错，不静默丢字段。
-  - **窗口集合**：默认产品布局是两个窗口；关闭时至少留一个。对应以后的 Ctrl+Shift+N、Ctrl+W、Ctrl+Tab。
-- `crates/canflow-app`：一个 GPUI 分析窗口，自定义绘制（不用 gpui-d3rs）：
+  - **窗口集合**：默认打开两个独立分析窗口；Ctrl+W 不能关掉最后一个。Ctrl+Shift+N 再开一个，Ctrl+Tab 在平台返回的窗口列表上切换。
+  - **解码线程**：选定信号在后台写入 SQLite。可在容器和样本批次之间停止。单个超大容器的解压还不能从中间打断。
+- `crates/canflow-app`：GPUI 分析窗口，自定义绘制（不用 gpui-d3rs）：
   - 深色底
   - 顶部读数：色块、信号名、播放头处的当前值
   - 青色阶梯线和半透明填充、淡竖网格、底部时间
   - 曲线在空档处断开，空档画斜纹
   - 样本合成桶时可选最小–最大带
   - 下方导航条标出当前可见窗口
-  - 播放头表示正在查看的时刻。这是离线回放，不是 Argus 那种跟到「现在」的系统监控，也没有进程表
+  - 播放头表示正在查看的时刻。回放、暂停、停止、点击或方向键跳转都作用在这条时间轴上
+  - 测量间隔吸附到当前视野里最近的采样点
+  - 项目和信号组按 schema_version 1 打开和保存，未知字段、未解析信号和空指纹匹配都保留
+  - 这是离线回放，不是 Argus 那种跟到「现在」的系统监控，也没有进程表
 
 阶梯是 CAN 信号的画法。实时页那种单调三次贝塞尔曲线不用于这里。
 
@@ -68,10 +80,8 @@ Linux 上 GPUI 0.2.2 经过 `zed-async-tar` 依赖 `xattr 0.2.3`，而后者仍�
 
 ## 下一步
 
-- 真正的多窗口（每个 `Workspace` 项一个 GPUI 窗口），而不是在状态栏里计数
-- 工程 / 信号组的打开、保存和未解析提示
-- 回放线程：暂停、停止、跳转，以及按容器索引给新选信号补当前视野
-- 游标与可见范围内的采样间隔测量（几何已经有 `snap_sample` / `interval`，窗口里有一个测量开关）
+- 解码进行中按当前视野优先补画，并允许在单个大容器内部取消
+- 信号列表超过十几个时的搜索和滚动
 - Windows 可执行文件打包；EXE 不内置 BLF/DBC
 - 与 Python 3.1.4 的黄金对照
 
