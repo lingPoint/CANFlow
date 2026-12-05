@@ -19,6 +19,8 @@ cargo run -p canflow-app
 
 `cargo test` 覆盖核心库：BLF 读写、容器时间索引、DBC 解码、SQLite 样本库、多文件回放计划和阶梯曲线几何。界面 crate 在没有显示器的环境里用 `cargo check` 即可；曲线几何不依赖窗口。
 
+Windows 预览包不是上面的 `cargo run`，也不是仓库根目录的 Python `CANFlow.exe`。见 [Windows 预览包](#windows-预览包)。
+
 Linux 上 GPUI 0.2.2 经过 `zed-async-tar` 依赖 `xattr 0.2.3`，而后者仍使用 `libc` 0.2.190 起已删除的 `ENOATTR`。`Cargo.lock` 因此把 `libc` 固定在 0.2.189、`mio` 固定在 1.2.4。在 GPUI 这条依赖链更新之前，不要单独升这两个版本。
 
 `cargo run -p canflow-app` 打开两个独立分析窗口。没有文件时使用合成轨迹。打开真实记录：
@@ -78,11 +80,39 @@ cargo run -p canflow-app -- --help
 
 定义指纹可以用同一套 JSON 再比一次 SHA-256。`definition_payload` 就是那条 JSON。
 
+## Windows 预览包
+
+English: this is a separate Windows zip of the GPUI app, `canflow-rs.exe` inside `canflow-rs-windows-x86_64.zip`. It is not CANFlow 3.1.4 and it is not `CANFlow.exe`. The Python workflow [`.github/workflows/build-windows-exe.yml`](../.github/workflows/build-windows-exe.yml) is unchanged.
+
+在 Windows 上打包（Linux 上不能编出这个 EXE；GPUI 的 release 构建要用 Windows SDK 里的 `fxc.exe` 把 HLSL 编进程序，并用 MSVC 链接）。需要：
+
+- Rust stable，以及目标 `x86_64-pc-windows-msvc`（脚本会执行 `rustup target add`）
+- Visual Studio Build Tools 的「使用 C++ 的桌面开发」，包含 MSVC 和 Windows 10/11 SDK。SDK 提供 `fxc.exe`（着色器）和 `rc.exe`（图标与版本信息）
+
+在仓库根目录：
+
+```powershell
+./scripts/build_rust_windows.ps1
+```
+
+产物是 `rust/dist/canflow-rs-windows-x86_64.zip`。里面是 `canflow-rs.exe`、`LICENSE.md`（PolyForm Noncommercial 1.0.0）和 `README.txt`。没有 BLF、DBC，也没有 Python 版的 `CANFlow.exe`。脚本用 `-C target-feature=+crt-static` 静态链接 C 运行库；如果链接结果仍依赖 VC++ 运行库 DLL，脚本会从本机的 VC 可再发行目录把那些 DLL 放进同一个目录。Direct3D 11 用系统自带的 DLL，不另外附带。
+
+若本机 SDK 版本不是 GPUI 写死的 `10.0.26100.0`，脚本会选用已安装 SDK 里最新的 x64 `fxc.exe`，并设置 `GPUI_FXC_PATH`。也可以自己先设置这个环境变量。
+
+本地 `cargo run -p canflow-app` 的程序名仍是 `canflow`。打进 zip 时改名为 `canflow-rs.exe`，避免和 Python 产品的 `CANFlow.exe` 弄混。Release 构建是 Windows GUI 子系统：双击不会弹出控制台；在已有控制台里运行 `canflow-rs.exe --help` 仍会打印用法。
+
+CI 是 [`.github/workflows/build-rust-windows.yml`](../.github/workflows/build-rust-windows.yml)，跑在 `windows-latest` 上，和 Python 的 `Build Windows EXE` 分开：
+
+- 改动 `rust/`、上述脚本或这个 workflow 的 pull request，以及推到 `main` 的同类提交，会编译并上传工件 `canflow-rs-windows-x86_64-<完整 SHA>`。Pull request 只上传工件，不创建 GitHub Release。
+- 推到 `main`，或在 Actions 里对手动运行 **Build Rust Windows package**（`workflow_dispatch`），还会发布预发布版本。标签是 `canflow-rs-<完整 SHA>`，标题是 `CANFlow Rust preview <短 SHA> (not 3.1.4)`，标记为 prerelease，并且 `--latest=false`，因此不会取代 [v3.1.4](https://github.com/lingPoint/CANFlow/releases/tag/v3.1.4)。
+- 不要为这个预览包打 `v*` 标签。`v*` 仍只留给 Python 正式版，且必须等于 `canflow/__init__.py` 里的 `__version__`。
+
+手动触发：打开仓库的 Actions → **Build Rust Windows package** → Run workflow，选中要构建的分支。跑完后，该次运行的 Artifacts 里有 zip；除 pull request 事件外，同一提交还会出现在 Releases 的预发布列表中。
+
 ## 下一步
 
 - 解码进行中按当前视野优先补画，并允许在单个大容器内部取消
 - 信号列表超过十几个时的搜索和滚动
-- Windows 可执行文件打包；EXE 不内置 BLF/DBC
 - 与 Python 3.1.4 的黄金对照
 
 不做的事：实时总线录制、Python 绑定、把 Argus 源码引进来。
