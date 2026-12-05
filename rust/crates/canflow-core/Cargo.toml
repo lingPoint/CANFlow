@@ -1,0 +1,16 @@
+[package]
+name = "canflow-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "CANFlow offline BLF analysis core for the Rust rewrite"
+license-file = "../../../LICENSE.md"
+
+[dependencies]
+autors-blf = "0.1.1"
+dbc-parse = "0.1.2"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "1"
