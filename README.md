@@ -71,3 +71,7 @@ python scripts/smoke_exe.py dist/CANFlow.exe
 
 CANFlow 源码公开，按 [PolyForm Noncommercial License 1.0.0](LICENSE.md) 授权，仅允许许可证规定的非商业用途。商业使用需要另行取得仓库所有者的许可。此许可证不是 OSI 开源许可证。
 
+## Rust 重写
+
+v3.1.4 仍是当前发布的产品。`rust/` 是后续 GPUI 桌面版的起步工作区，不替换本目录的 Python 应用，说明见 [rust/README.md](rust/README.md)。
+
