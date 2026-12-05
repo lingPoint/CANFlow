@@ -75,3 +75,5 @@ CANFlow 源码公开，按 [PolyForm Noncommercial License 1.0.0](LICENSE.md) �
 
 v3.1.4 仍是当前发布的产品。`rust/` 是后续 GPUI 桌面版的起步工作区，不替换本目录的 Python 应用，说明见 [rust/README.md](rust/README.md)。
 
+Rust 桌面版的 Windows 预览包走单独的 workflow，工件和预发布标签 `canflow-rs-<提交>` 里是 `canflow-rs-windows-x86_64.zip`（`canflow-rs.exe`）。它不是本页的 `CANFlow.exe`，也不替换 [v3.1.4](https://github.com/lingPoint/CANFlow/releases/tag/v3.1.4)。
+
