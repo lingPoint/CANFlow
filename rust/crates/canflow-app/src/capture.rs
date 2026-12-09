@@ -1,10 +1,10 @@
 //! One analysis session: BLF sequence, DBC mapping, sample store, and decode job.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 
-use canflow_core::dbc::{saved_fingerprint_accepts, DatabaseSet};
+use canflow_core::dbc::{message_match_label, saved_fingerprint_accepts, DatabaseSet};
 use canflow_core::decode::{DecodeJob, DecodeRequest};
 use canflow_core::project::{
     self, dbc_reference_for, resolve_dbc, DbcReference, ProjectDocument, SignalGroup,
@@ -31,6 +31,15 @@ pub struct SeriesSlice {
     pub unit: String,
     pub samples: Vec<Sample>,
     pub bands: Vec<Band>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ChannelRow {
+    pub channel: u16,
+    pub in_blf: bool,
+    pub dbc_label: String,
+    pub dbc_tip: String,
+    pub match_text: String,
 }
 
 pub struct CaptureSession {
@@ -129,9 +138,30 @@ impl CaptureSession {
     }
 
     pub fn set_dbc(&mut self, channel: u16, path: &Path) -> Result<(), String> {
-        self.dbc_files.insert(channel, path.to_path_buf());
-        self.reload_databases()?;
-        if self.active_keys().is_empty() {
+        self.assign_dbc(channel, path, true)
+    }
+
+    /// Dialog assignment does not invent a selection. The signal list does that.
+    pub fn assign_dbc(
+        &mut self,
+        channel: u16,
+        path: &Path,
+        select_if_empty: bool,
+    ) -> Result<(), String> {
+        let previous = self.dbc_files.insert(channel, path.to_path_buf());
+        if let Err(error) = self.reload_databases() {
+            match previous {
+                Some(path) => {
+                    self.dbc_files.insert(channel, path);
+                }
+                None => {
+                    self.dbc_files.remove(&channel);
+                }
+            }
+            let _ = self.reload_databases();
+            return Err(error);
+        }
+        if select_if_empty && self.active_keys().is_empty() {
             self.select_first(3);
         }
         self.note = format!("通道 {channel} 已配置 DBC");
@@ -139,15 +169,24 @@ impl CaptureSession {
         Ok(())
     }
 
-    pub fn toggle_signal(&mut self, key: &SignalKey) {
-        if let Some(index) = self
-            .signal_refs
-            .iter()
-            .position(|reference| &reference.key == key)
-        {
-            self.signal_refs.remove(index);
-            self.note = format!("已隐藏 {}", key.name);
+    pub fn remove_channel(&mut self, channel: u16) {
+        self.dbc_files.remove(&channel);
+        self.project.mappings.retain(|item| item.channel != channel);
+        self.signal_refs.retain(|item| item.key.channel != channel);
+        if let Err(error) = self.reload_databases() {
+            self.note = error;
         } else {
+            self.note = format!("已删除通道 {channel} 的映射");
+        }
+        self.restart_decode();
+    }
+
+    pub fn set_signal_checked(&mut self, key: &SignalKey, checked: bool) {
+        let present = self.signal_refs.iter().any(|item| &item.key == key);
+        if checked == present {
+            return;
+        }
+        if checked {
             let fingerprint = self
                 .databases
                 .as_ref()
@@ -155,9 +194,151 @@ impl CaptureSession {
             self.signal_refs
                 .push(SignalReference::new(key.clone(), fingerprint));
             self.note = format!("已选择 {}", key.name);
+        } else {
+            self.signal_refs.retain(|item| &item.key != key);
+            self.note = format!("已取消 {}", key.name);
         }
         self.cached_view = None;
         self.restart_decode();
+    }
+
+    pub fn channel_rows(&self, extra: &BTreeSet<u16>) -> Vec<ChannelRow> {
+        let mut recorded = BTreeSet::new();
+        let mut observed: BTreeMap<u16, BTreeSet<(u32, bool)>> = BTreeMap::new();
+        if let Some(plan) = &self.plan {
+            for file in &plan.files {
+                recorded.extend(file.channels.iter().copied());
+                for item in &file.max_payloads {
+                    recorded.insert(item.channel);
+                    observed
+                        .entry(item.channel)
+                        .or_default()
+                        .insert((item.frame_id, item.extended));
+                }
+            }
+        }
+        let mut channels: BTreeSet<u16> = recorded.clone();
+        channels.extend(self.dbc_files.keys().copied());
+        channels.extend(self.project.mappings.iter().map(|item| item.channel));
+        channels.extend(extra.iter().copied());
+        channels
+            .into_iter()
+            .map(|channel| {
+                self.channel_row(channel, recorded.contains(&channel), observed.get(&channel))
+            })
+            .collect()
+    }
+
+    pub fn apply_group(&mut self, group: &SignalGroup, append: bool) -> String {
+        let Some(databases) = self.databases.clone() else {
+            return "请先配置 DBC".into();
+        };
+        let available: BTreeSet<_> = self.available.iter().cloned().collect();
+        let mut matched = Vec::new();
+        let mut missing = 0usize;
+        let mut conflicts = 0usize;
+        for reference in &group.signals {
+            if !available.contains(&reference.key) {
+                missing += 1;
+                continue;
+            }
+            let Some(current) = databases.fingerprint(&reference.key) else {
+                conflicts += 1;
+                continue;
+            };
+            if !saved_fingerprint_accepts(reference.fingerprint.as_deref(), &current) {
+                conflicts += 1;
+                continue;
+            }
+            matched.push(SignalReference::new(reference.key.clone(), Some(current)));
+        }
+        let matched_count = matched.len();
+        if append {
+            for reference in matched {
+                if self
+                    .signal_refs
+                    .iter()
+                    .any(|have| have.key == reference.key)
+                {
+                    continue;
+                }
+                self.signal_refs.push(reference);
+            }
+        } else {
+            self.signal_refs = matched;
+        }
+        self.cached_view = None;
+        self.restart_decode();
+        let mut detail = format!("已应用 {matched_count} 个信号");
+        if missing > 0 || conflicts > 0 {
+            detail.push_str(&format!("；缺失 {missing}，定义冲突 {conflicts}"));
+        }
+        self.note = detail.clone();
+        detail
+    }
+
+    fn channel_row(
+        &self,
+        channel: u16,
+        in_blf: bool,
+        observed: Option<&BTreeSet<(u32, bool)>>,
+    ) -> ChannelRow {
+        if let Some(path) = self.dbc_files.get(&channel) {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let match_text = match observed {
+                Some(ids) if !ids.is_empty() => {
+                    let defined = self
+                        .databases
+                        .as_ref()
+                        .map(|databases| databases.defined_frames(channel))
+                        .unwrap_or_default();
+                    let defined: BTreeSet<_> = defined.into_iter().collect();
+                    let matched = ids.iter().filter(|id| defined.contains(id)).count();
+                    if self.databases.is_none() {
+                        "DBC 无法读取".into()
+                    } else {
+                        message_match_label(matched, ids.len())
+                    }
+                }
+                _ => "无 BLF 报文".into(),
+            };
+            return ChannelRow {
+                channel,
+                in_blf,
+                dbc_label: name,
+                dbc_tip: path.display().to_string(),
+                match_text,
+            };
+        }
+        if let Some(saved) = self
+            .project
+            .mappings
+            .iter()
+            .find(|item| item.channel == channel)
+        {
+            let missing = saved
+                .absolute_path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(saved.absolute_path.as_str());
+            return ChannelRow {
+                channel,
+                in_blf,
+                dbc_label: format!("缺失：{missing}"),
+                dbc_tip: saved.absolute_path.clone(),
+                match_text: "DBC 缺失".into(),
+            };
+        }
+        ChannelRow {
+            channel,
+            in_blf,
+            dbc_label: "未指定".into(),
+            dbc_tip: String::new(),
+            match_text: "未配置 DBC".into(),
+        }
     }
 
     pub fn open_project(&mut self, path: &Path) -> Result<(), String> {
@@ -222,11 +403,6 @@ impl CaptureSession {
         self.cached_view = None;
         self.restart_decode();
         Ok(())
-    }
-
-    pub fn export_group(&self, path: &Path, name: &str) -> Result<(), String> {
-        let group = SignalGroup::new(name, self.selection_refs());
-        project::save_signal_group(path, &group).map_err(|err| err.to_string())
     }
 
     /// Poll the decode thread. Returns true when the chart cache should refresh.
@@ -411,7 +587,7 @@ impl CaptureSession {
         Ok(mappings)
     }
 
-    fn selection_refs(&self) -> Vec<SignalReference> {
+    pub(crate) fn selection_refs(&self) -> Vec<SignalReference> {
         self.signal_refs
             .iter()
             .map(|reference| {

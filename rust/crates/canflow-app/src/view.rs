@@ -85,11 +85,11 @@ fn live_windows(cx: &App) -> usize {
         .unwrap_or_else(|| shell_count(cx))
 }
 
-struct AnalysisWindow {
+pub(crate) struct AnalysisWindow {
     focus: FocusHandle,
     demo: DemoCapture,
-    session: CaptureSession,
-    dbc_channel: u16,
+    pub(crate) session: CaptureSession,
+    pub(crate) dialogs: crate::editors::Dialogs,
     playback: Playback,
     focused: usize,
     view: TimeRange,
@@ -126,7 +126,7 @@ impl AnalysisWindow {
             view: demo.initial_view,
             demo,
             session: CaptureSession::new(),
-            dbc_channel: 0,
+            dialogs: crate::editors::Dialogs::load(),
             playback,
             focused: 0,
             show_band: true,
@@ -164,7 +164,7 @@ impl AnalysisWindow {
         self.adopt_plan();
     }
 
-    fn note_result(&mut self, result: Result<(), String>) {
+    pub(crate) fn note_result(&mut self, result: Result<(), String>) {
         if let Err(error) = result {
             self.status = error;
         } else if !self.session.note.is_empty() {
@@ -312,6 +312,11 @@ impl AnalysisWindow {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialogs.handle_key(event, &mut self.session) {
+            self.note_result(Ok(()));
+            cx.notify();
+            return;
+        }
         let key = event.keystroke.key.to_ascii_lowercase();
         let key = key.as_str();
         let modifiers = event.keystroke.modifiers;
@@ -421,19 +426,6 @@ impl AnalysisWindow {
         self.adopt_plan();
     }
 
-    fn pick_dbc(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("配置 DBC")
-            .add_filter("DBC", &["dbc"])
-            .pick_file()
-        else {
-            return;
-        };
-        let result = self.session.set_dbc(self.dbc_channel, &path);
-        self.note_result(result);
-        self.adopt_plan();
-    }
-
     fn pick_project(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .set_title("打开项目")
@@ -458,32 +450,6 @@ impl AnalysisWindow {
         };
         let path = ensure_suffix(path, ".canflow.json");
         let result = self.session.save_project(&path);
-        self.note_result(result);
-    }
-
-    fn pick_group(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("导入信号组")
-            .add_filter("信号组", &["json"])
-            .pick_file()
-        else {
-            return;
-        };
-        let result = self.session.import_group(&path);
-        self.note_result(result);
-    }
-
-    fn save_group_as(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("导出信号组")
-            .set_file_name("signals.canflow-signals.json")
-            .add_filter("信号组", &["json"])
-            .save_file()
-        else {
-            return;
-        };
-        let path = ensure_suffix(path, ".canflow-signals.json");
-        let result = self.session.export_group(&path, "信号组");
         self.note_result(result);
     }
 }
@@ -584,6 +550,7 @@ impl Render for AnalysisWindow {
             .size_full()
             .flex()
             .flex_col()
+            .relative()
             .bg(rgb(0x141518))
             .text_color(rgb(0xd5d8dc))
             .text_size(px(13.0))
@@ -654,6 +621,7 @@ impl Render for AnalysisWindow {
                     .child(self.navigator(overview, color_index, cx)),
             )
             .child(self.status_bar(reading))
+            .child(crate::editors::layer(self, cx))
     }
 }
 
@@ -694,13 +662,11 @@ impl AnalysisWindow {
                                 cx.notify();
                             }))
                             .child(button("配置 DBC", false, cx, |this, cx| {
-                                this.pick_dbc();
+                                this.dialogs.open_mapping(&this.session);
                                 cx.notify();
                             }))
-                            .child(button("DBC 通道", false, cx, |this, cx| {
-                                this.dbc_channel = (this.dbc_channel + 1) % 4;
-                                this.status =
-                                    format!("下一个 DBC 将配置到通道 {}", this.dbc_channel);
+                            .child(button("添加信号", false, cx, |this, cx| {
+                                this.dialogs.open_signals();
                                 cx.notify();
                             }))
                             .child(button("打开项目", false, cx, |this, cx| {
@@ -709,14 +675,6 @@ impl AnalysisWindow {
                             }))
                             .child(button("保存项目", false, cx, |this, cx| {
                                 this.save_project_as();
-                                cx.notify();
-                            }))
-                            .child(button("导入信号组", false, cx, |this, cx| {
-                                this.pick_group();
-                                cx.notify();
-                            }))
-                            .child(button("导出信号组", false, cx, |this, cx| {
-                                this.save_group_as();
                                 cx.notify();
                             })),
                     ),
@@ -858,39 +816,6 @@ impl AnalysisWindow {
             );
         }
         if self.using_capture() {
-            for (index, key) in self.session.available.iter().take(12).enumerate() {
-                let selected = self
-                    .session
-                    .signal_refs
-                    .iter()
-                    .any(|reference| &reference.key == key);
-                let name = key.name.clone();
-                row = row.child(
-                    div()
-                        .id(("pick", index))
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded_md()
-                        .text_size(px(11.0))
-                        .bg(if selected {
-                            rgb(0x1d3a42)
-                        } else {
-                            rgb(0x20242a)
-                        })
-                        .cursor_pointer()
-                        .child(name)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                if let Some(key) = this.session.available.get(index).cloned() {
-                                    this.session.toggle_signal(&key);
-                                    this.note_result(Ok(()));
-                                }
-                                cx.notify();
-                            }),
-                        ),
-                );
-            }
             for reference in &self.session.signal_refs {
                 let resolved = self
                     .session
@@ -1021,7 +946,7 @@ impl AnalysisWindow {
     }
 }
 
-fn button(
+pub(crate) fn button(
     label: &'static str,
     active: bool,
     cx: &mut Context<AnalysisWindow>,
