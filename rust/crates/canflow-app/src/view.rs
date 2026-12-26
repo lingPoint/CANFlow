@@ -15,7 +15,7 @@ use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
-    ActiveTheme as _, Selectable as _, Sizable as _, Theme, ThemeMode,
+    ActiveTheme as _, Selectable as _, Sizable as _, Theme, ThemeMode, WindowExt as _,
 };
 use gpui_kit::{
     canvas, div, prelude::*, px, rgb, size, AnyWindowHandle, App, Bounds, Context, Entity,
@@ -209,7 +209,6 @@ pub(crate) struct AnalysisWindow {
 
 impl AnalysisWindow {
     fn new(window: &mut Window, cx: &mut Context<Self>, launch: Launch) -> Self {
-        let _ = window;
         let release = cx.on_release(|_this, cx| {
             bump_shell(cx, -1);
             refresh_closed_window_status(cx);
@@ -251,7 +250,7 @@ impl AnalysisWindow {
             view: initial_view,
             demo,
             session: CaptureSession::new(),
-            dialogs: crate::editors::Dialogs::load(),
+            dialogs: crate::editors::Dialogs::new(window, cx),
             playback,
             focused: 0,
             hidden: BTreeSet::new(),
@@ -443,9 +442,7 @@ impl AnalysisWindow {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialogs.handle_key(event, &mut self.session) {
-            self.note_result(Ok(()));
-            cx.notify();
+        if window.has_active_dialog(cx) {
             return;
         }
         let key = event.keystroke.key.to_ascii_lowercase();
@@ -856,7 +853,6 @@ impl Render for AnalysisWindow {
                 ),
             )
             .child(self.status_bar(reading))
-            .child(crate::editors::layer(self, cx))
     }
 }
 
@@ -896,40 +892,32 @@ impl AnalysisWindow {
                                 this.pick_blf();
                                 cx.notify();
                             }))
-                            .child(button("config-dbc", "配置 DBC", false, cx, |this, cx| {
-                                this.dialogs.open_mapping(&this.session);
+                            .child(
+                                Button::new("config-dbc")
+                                    .small()
+                                    .label("配置 DBC")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_mapping(window, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("add-signal")
+                                    .small()
+                                    .label("添加信号")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_signals(window, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(button("open-project", "打开项目", false, cx, |this, cx| {
+                                this.pick_project();
                                 cx.notify();
                             }))
-                            .child(button(
-                                "add-signal",
-                                "添加信号",
-                                false,
-                                cx,
-                                |this, cx| {
-                                    this.dialogs.open_signals();
-                                    cx.notify();
-                                },
-                            ))
-                            .child(button(
-                                "open-project",
-                                "打开项目",
-                                false,
-                                cx,
-                                |this, cx| {
-                                    this.pick_project();
-                                    cx.notify();
-                                },
-                            ))
-                            .child(button(
-                                "save-project",
-                                "保存项目",
-                                false,
-                                cx,
-                                |this, cx| {
-                                    this.save_project_as();
-                                    cx.notify();
-                                },
-                            )),
+                            .child(button("save-project", "保存项目", false, cx, |this, cx| {
+                                this.save_project_as();
+                                cx.notify();
+                            })),
                     ),
             )
             .child(
