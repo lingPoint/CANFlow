@@ -14,10 +14,10 @@ use gpui_kit::component::{
     Selectable as _, Sizable as _, Theme, ThemeMode,
 };
 use gpui_kit::{
-    canvas, div, prelude::*, px, rgb, size, App, Bounds, Context, FocusHandle, Global,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Render, ScrollEvent, SharedString, Styled,
-    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
+    canvas, div, prelude::*, px, rgb, size, AnyWindowHandle, App, Bounds, Context, FocusHandle,
+    Global, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, ScrollEvent, SharedString,
+    Styled, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
 };
 
 use crate::capture::CaptureSession;
@@ -50,12 +50,18 @@ pub fn run(launch: Launch) {
 fn open_analysis(cx: &mut App, launch: Launch) {
     bump_shell(cx, 1);
     let options = window_options(cx);
-    gpui_kit::open_window(options, cx, move |window, cx| {
+    let open = gpui_kit::open_window(options, cx, move |window, cx| {
         let view = cx.new(|cx| AnalysisWindow::new(window, cx, launch));
         remember_window(cx, view.downgrade());
         view
+    });
+    cx.spawn(async move |cx| {
+        if let Err(error) = open.await {
+            eprintln!("打开分析窗口失败：{error}");
+            cx.update(|cx| bump_shell(cx, -1));
+        }
     })
-    .detach_and_log_err(cx);
+    .detach();
 }
 
 fn window_options(cx: &mut App) -> WindowOptions {
@@ -140,6 +146,19 @@ fn live_windows(cx: &App) -> usize {
         .map(|stack| stack.len())
         .unwrap_or(0);
     stacked.max(cx.windows().len()).max(shell_count(cx))
+}
+
+fn open_window_handles(cx: &App) -> Vec<AnyWindowHandle> {
+    let mut handles = cx.window_stack().unwrap_or_default();
+    for handle in cx.windows() {
+        if !handles
+            .iter()
+            .any(|existing| existing.window_id() == handle.window_id())
+        {
+            handles.push(handle);
+        }
+    }
+    handles
 }
 
 struct AnalysisWindow {
@@ -446,12 +465,17 @@ impl AnalysisWindow {
     }
 
     fn cycle_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(stack) = cx.window_stack() else {
+        let stack = open_window_handles(cx);
+        if stack.is_empty() {
             self.set_status("当前平台没有返回窗口列表");
             return;
-        };
+        }
         if stack.len() < 2 {
-            self.set_status("只有一个分析窗口");
+            if live_windows(cx) > stack.len() {
+                self.set_status("新的分析窗口还在打开");
+            } else {
+                self.set_status("只有一个分析窗口");
+            }
             return;
         }
         let current = window.window_handle();
