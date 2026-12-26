@@ -1,11 +1,12 @@
 //! GPUI Kit analysis window for the CANFlow Rust rewrite.
 //!
-//! Toolbar controls come from GPUI Kit. Tracks use Kit LineChart.
+//! Title bar, toolbar and status bar come from GPUI Kit. Tracks use Kit LineChart.
 //! Geometry and decode live in `canflow-core`.
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod capture;
+mod chrome;
 mod editors;
 mod launch;
 mod tracks;

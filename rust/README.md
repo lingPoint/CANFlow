@@ -44,8 +44,10 @@ cargo run -p canflow-app -- --help
   - **工程与信号组**：读写 schema_version 1 的 `.canflow.json` / `.canflow-signals.json`。未知字段原样保留。版本不是 1 就报错，不静默丢字段。
   - **窗口集合**：默认打开两个独立分析窗口；Ctrl+W 不能关掉最后一个。Ctrl+Shift+N 再开一个，Ctrl+Tab 在平台返回的窗口列表上切换。
   - **解码线程**：选定信号在后台写入 SQLite。可在容器和样本批次之间停止。单个超大容器的解压还不能从中间打断。
-- `crates/canflow-app`：GPUI Kit 分析窗口。工具栏按钮来自 Kit；曲线用 Kit 的 `LineChart`：
-  - 深色底
+- `crates/canflow-app`：GPUI Kit 分析窗口。两行顶栏、左侧信号列表、分轨道曲线和底栏都用 Kit：
+  - `TitleBar` 放窗口和项目操作，下一行 `Toolbar` 放导入、配置 DBC、添加信号、回放和显示设置
+  - 浅色和深色用 Kit 的 Default Light / Default Dark，选择记在本机
+  - 「配置 DBC」打开通道表对话框，按通道指定 DBC；工具栏不再另放通道选择
   - 左侧信号列表用 Checkbox 控制轨道是否显示
   - 每条可见轨道一条 `LineChart.step_after`，空档切开后留空
   - 最小–最大打开时再叠一层不接收指针的低值和高值折线
@@ -53,6 +55,7 @@ cargo run -p canflow-app -- --help
   - 下方全程走势用不可交互的 `LineChart`，可见范围用范围 Slider
   - 播放头表示正在查看的时刻。回放、暂停、停止、点击或方向键跳转都作用在这条时间轴上
   - 测量间隔吸附到当前视野里最近的采样点
+  - 底部 `StatusBar` 显示当前步骤、游标读数和解码进度
   - 项目和信号组按 schema_version 1 打开和保存，未知字段、未解析信号和空指纹匹配都保留
   - 这是离线回放，不是 Argus 那种跟到「现在」的系统监控，也没有进程表
 
