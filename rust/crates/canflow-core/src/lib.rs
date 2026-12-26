@@ -1,9 +1,9 @@
 //! Offline CAN/CAN FD analysis core for the Rust rewrite of CANFlow.
 //!
-//! The shipping product remains the Python 3.1.4 application. This crate holds
-//! the library behavior that rewrite will keep: BLF frames and a container time
-//! index, DBC decode, a WAL sample store, and sequential multi-file replay
-//! planning. It does not record a live bus.
+//! This crate holds the library behavior of the GPUI desktop app: BLF frames
+//! and a container time index, DBC decode, a WAL sample store, and sequential
+//! multi-file replay planning. Decode rules follow the Python 3.1.4 product.
+//! It does not record a live bus.
 //!
 //! Licensed under the PolyForm Noncommercial License 1.0.0. See `LICENSE.md`
 //! at the repository root.

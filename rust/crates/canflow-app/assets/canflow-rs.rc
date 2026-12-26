@@ -1,10 +1,11 @@
-// Icon and version info for the Rust preview executable.
+// Icon and version info for the GPUI Windows executable.
 // GPUI already embeds the per-monitor DPI manifest. Do not add another RT_MANIFEST.
+// FILEVERSION, FileVersion, and ProductVersion are filled from canflow-app's Cargo.toml version.
 1 ICON "assets/canflow-rs.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION @VERSION_COMMAS@
+PRODUCTVERSION @VERSION_COMMAS@
 FILEFLAGSMASK 0x3F
 FILEFLAGS 0
 FILEOS 0x40004
@@ -15,14 +16,14 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "FileDescription", "CANFlow Rust preview (not CANFlow 3.1.4)"
-      VALUE "FileVersion", "0.1.0"
+      VALUE "FileDescription", "CANFlow GPUI desktop"
+      VALUE "FileVersion", "@VERSION@"
       VALUE "InternalName", "canflow-rs"
       VALUE "LegalCopyright", "PolyForm Noncommercial 1.0.0"
       VALUE "OriginalFilename", "canflow-rs.exe"
-      VALUE "ProductName", "CANFlow Rust preview"
-      VALUE "ProductVersion", "0.1.0-preview"
-      VALUE "Comments", "Offline GPUI build. No bundled BLF or DBC. Not the Python CANFlow 3.1.4 product."
+      VALUE "ProductName", "CANFlow"
+      VALUE "ProductVersion", "@VERSION@"
+      VALUE "Comments", "Offline GPUI build. No bundled BLF or DBC."
     END
   END
   BLOCK "VarFileInfo"

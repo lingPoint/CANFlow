@@ -1,4 +1,4 @@
-# Build the Rust/GPUI preview zip (canflow-rs.exe).
+# Build the GPUI Windows zip (canflow-rs.exe) as canflow-rs-windows-x86_64.zip.
 # This does not build or publish the Python CANFlow.exe.
 
 param(
@@ -21,6 +21,12 @@ $stage = Join-Path $OutputDirectory $stageName
 $zipPath = Join-Path $OutputDirectory "$stageName.zip"
 $target = 'x86_64-pc-windows-msvc'
 $builtExe = Join-Path $root "rust\target\$target\release\canflow.exe"
+$cargoToml = Join-Path $root 'rust\crates\canflow-app\Cargo.toml'
+$versionMatch = Select-String -LiteralPath $cargoToml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+if (-not $versionMatch) {
+    throw "Could not read the GPUI version from $cargoToml"
+}
+$packageVersion = $versionMatch.Matches[0].Groups[1].Value
 
 function Invoke-Native {
     param(
@@ -211,6 +217,26 @@ function Assert-PreviewExit {
     }
 }
 
+function Assert-PackageVersion {
+    param(
+        [Parameter(Mandatory)][string]$Exe,
+        [Parameter(Mandatory)][string]$Expected
+    )
+    $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($Exe)
+    $fileVersion = [string]$info.FileVersion
+    $productVersion = [string]$info.ProductVersion
+    $ok = @($Expected, "$Expected.0")
+    if ($ok -notcontains $fileVersion -and $ok -notcontains $productVersion) {
+        throw "canflow-rs.exe version resource is FileVersion='$fileVersion' ProductVersion='$productVersion', expected $Expected from canflow-app"
+    }
+    if ($fileVersion -and $ok -notcontains $fileVersion) {
+        throw "canflow-rs.exe FileVersion is '$fileVersion', expected $Expected from canflow-app"
+    }
+    if ($productVersion -and $ok -notcontains $productVersion) {
+        throw "canflow-rs.exe ProductVersion is '$productVersion', expected $Expected from canflow-app"
+    }
+}
+
 $fxc = Find-Fxc
 $env:GPUI_FXC_PATH = $fxc
 Write-Host "GPUI_FXC_PATH=$fxc"
@@ -317,10 +343,10 @@ $staged = Get-ChildItem -LiteralPath $stage -File -Recurse
 foreach ($file in $staged) {
     $lowerName = $file.Name.ToLowerInvariant()
     if ($file.Extension -match '^(?i)\.(blf|dbc)$' -or $lowerName -eq 'canflow.exe') {
-        throw "Refusing to package $($file.FullName). The preview contains no BLF/DBC and is not CANFlow.exe."
+        throw "Refusing to package $($file.FullName). The GPUI package contains no BLF/DBC and is not CANFlow.exe."
     }
     if ($allowedNames -notcontains $lowerName) {
-        throw "Unexpected file in the preview package: $($file.Name)"
+        throw "Unexpected file in the GPUI package: $($file.Name)"
     }
 }
 foreach ($required in @('canflow-rs.exe', 'LICENSE.md', 'README.txt')) {
@@ -329,8 +355,11 @@ foreach ($required in @('canflow-rs.exe', 'LICENSE.md', 'README.txt')) {
     }
 }
 
-Assert-PreviewExit (Join-Path $stage 'canflow-rs.exe') '--help' 0
-Assert-PreviewExit (Join-Path $stage 'canflow-rs.exe') '--not-a-real-flag' 2
+$stagedExe = Join-Path $stage 'canflow-rs.exe'
+Assert-PackageVersion $stagedExe $packageVersion
+Assert-PreviewExit $stagedExe '--help' 0
+Assert-PreviewExit $stagedExe '--version' 0
+Assert-PreviewExit $stagedExe '--not-a-real-flag' 2
 
 if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
 Compress-Archive -Path $stage -DestinationPath $zipPath -CompressionLevel Optimal
@@ -355,12 +384,13 @@ Write-Host "Wrote $zipPath"
 if ($env:GITHUB_STEP_SUMMARY) {
     $dllLine = if ($runtimeNeeded.Count -gt 0) { ($runtimeNeeded | Sort-Object -Unique) -join ', ' } else { 'none (C runtime linked statically)' }
     @"
-## CANFlow Rust Windows preview
+## CANFlow GPUI Windows package
 
-This is not CANFlow 3.1.4 and not ``CANFlow.exe``.
+Formal ``v*`` tags publish this zip as the latest release when the tag matches GPUI version ``$packageVersion``.
 
 - Zip: ``canflow-rs-windows-x86_64.zip``
 - Binary: ``canflow-rs.exe``
+- Version: ``$packageVersion``
 - Commit: ``$sha``
 - VC++ DLLs copied into the zip: $dllLine
 "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
