@@ -4,6 +4,7 @@
 //! Geometry and decode live in `canflow-core`.
 
 mod capture;
+mod editors;
 mod launch;
 mod paint;
 mod view;
