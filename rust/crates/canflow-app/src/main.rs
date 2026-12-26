@@ -1,9 +1,10 @@
 //! GPUI Kit analysis window for the CANFlow Rust rewrite.
 //!
-//! Toolbar controls come from GPUI Kit. The chart is still drawn here.
+//! Title bar, toolbar and status bar come from GPUI Kit. The chart is still drawn here.
 //! Geometry and decode live in `canflow-core`.
 
 mod capture;
+mod chrome;
 mod launch;
 mod paint;
 mod view;
