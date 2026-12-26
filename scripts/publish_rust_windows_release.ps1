@@ -109,10 +109,33 @@ if ($LASTEXITCODE -ne 0) {
     }
     gh release upload $tag $zipItem.FullName --clobber --repo $env:GITHUB_REPOSITORY
     if ($LASTEXITCODE -ne 0) { throw "gh release upload failed for $tag" }
+    if ($formal) {
+        # Upload does not publish a draft, clear prerelease, or mark latest.
+        gh release edit $tag `
+            --repo $env:GITHUB_REPOSITORY `
+            --draft=false `
+            --prerelease=false `
+            --latest `
+            --title $title `
+            @notesFlags
+        if ($LASTEXITCODE -ne 0) { throw "gh release edit failed for $tag" }
+    }
 }
 
 $url = gh release view $tag --repo $env:GITHUB_REPOSITORY --json url,isPrerelease,isDraft,tagName --jq '{url:.url,tag:.tagName,prerelease:.isPrerelease,draft:.isDraft}'
 if ($LASTEXITCODE -ne 0) { throw "gh release view failed for $tag" }
+if ($formal) {
+    $state = gh release view $tag --repo $env:GITHUB_REPOSITORY --json isDraft,isPrerelease,tagName | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw "gh release view failed for $tag" }
+    if ($state.isDraft -or $state.isPrerelease) {
+        throw "Formal release $tag is still draft=$($state.isDraft) prerelease=$($state.isPrerelease)"
+    }
+    $latestTag = gh api "repos/$($env:GITHUB_REPOSITORY)/releases/latest" --jq .tag_name
+    if ($LASTEXITCODE -ne 0) { throw "Could not read the latest release after publishing $tag" }
+    if ($latestTag -ne $tag) {
+        throw "Formal release $tag is published but latest is $latestTag"
+    }
+}
 Write-Host $url
 if ($env:GITHUB_STEP_SUMMARY) {
     $kind = if ($formal) { "Formal latest GPUI release" } else { "Prerelease preview (can become a formal GPUI release)" }
