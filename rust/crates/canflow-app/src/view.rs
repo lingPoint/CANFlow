@@ -17,7 +17,7 @@ use gpui_kit::{
     canvas, div, prelude::*, px, rgb, size, App, Bounds, Context, FocusHandle, Global,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, Pixels, Render, ScrollEvent, SharedString, Styled,
-    TitlebarOptions, Window, WindowBounds, WindowOptions,
+    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
 };
 
 use crate::capture::CaptureSession;
@@ -26,6 +26,7 @@ use crate::paint::{self, series_color, DrawnBand};
 
 struct Shell {
     count: usize,
+    views: Vec<WeakEntity<AnalysisWindow>>,
 }
 
 impl Global for Shell {}
@@ -36,7 +37,10 @@ pub fn run(launch: Launch) {
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
-            cx.set_global(Shell { count: 0 });
+            cx.set_global(Shell {
+                count: 0,
+                views: Vec::new(),
+            });
             open_analysis(cx, launch);
             open_analysis(cx, Launch::default());
             cx.activate(true);
@@ -47,7 +51,9 @@ fn open_analysis(cx: &mut App, launch: Launch) {
     bump_shell(cx, 1);
     let options = window_options(cx);
     gpui_kit::open_window(options, cx, move |window, cx| {
-        cx.new(|cx| AnalysisWindow::new(window, cx, launch))
+        let view = cx.new(|cx| AnalysisWindow::new(window, cx, launch));
+        remember_window(cx, view.downgrade());
+        view
     })
     .detach_and_log_err(cx);
 }
@@ -70,13 +76,53 @@ fn window_options(cx: &mut App) -> WindowOptions {
 
 fn bump_shell(cx: &mut App, delta: isize) {
     if cx.try_global::<Shell>().is_none() {
-        cx.set_global(Shell { count: 0 });
+        cx.set_global(Shell {
+            count: 0,
+            views: Vec::new(),
+        });
     }
     let shell = cx.global_mut::<Shell>();
     if delta >= 0 {
         shell.count += delta as usize;
     } else {
         shell.count = shell.count.saturating_sub((-delta) as usize);
+    }
+}
+
+fn remember_window(cx: &mut App, view: WeakEntity<AnalysisWindow>) {
+    if cx.try_global::<Shell>().is_none() {
+        cx.set_global(Shell {
+            count: 0,
+            views: Vec::new(),
+        });
+    }
+    let shell = cx.global_mut::<Shell>();
+    shell.views.retain(|existing| existing.upgrade().is_some());
+    shell.views.push(view);
+}
+
+fn window_status(status: &str) -> bool {
+    status.starts_with("切换到下一个分析窗口")
+        || status.starts_with("已打开新的分析窗口")
+        || status.starts_with("已关闭一个分析窗口")
+        || status == "只有一个分析窗口"
+        || status == "至少保留一个分析窗口"
+        || status == "当前平台没有返回窗口列表"
+}
+
+fn refresh_closed_window_status(cx: &mut App) {
+    let remaining = shell_count(cx).max(1);
+    let views = cx
+        .try_global::<Shell>()
+        .map(|shell| shell.views.clone())
+        .unwrap_or_default();
+    for view in views {
+        let _ = view.update(cx, |window, cx| {
+            if window_status(&window.status) {
+                window.set_status(format!("已关闭一个分析窗口，当前 {remaining} 个。"));
+                cx.notify();
+            }
+        });
     }
 }
 
@@ -119,7 +165,10 @@ struct AnalysisWindow {
 impl AnalysisWindow {
     fn new(window: &mut Window, cx: &mut Context<Self>, launch: Launch) -> Self {
         let _ = window;
-        let release = cx.on_release(|_this, cx| bump_shell(cx, -1));
+        let release = cx.on_release(|_this, cx| {
+            bump_shell(cx, -1);
+            refresh_closed_window_status(cx);
+        });
         let demo = history_capture();
         let plan = canflow_core::replay::plan_replays(vec![canflow_core::replay::CaptureFile {
             path: "demo://history".into(),
