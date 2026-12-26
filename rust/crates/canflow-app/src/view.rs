@@ -9,7 +9,7 @@ use std::time::Instant;
 use canflow_core::demo::{history_capture, DemoCapture};
 use canflow_core::replay::{Playback, Transport};
 use canflow_core::timeutil::format_playhead;
-use canflow_core::waveform::{self, Gap, Sample, TimeRange};
+use canflow_core::waveform::{self, Gap, Sample, StoredBand, TimeRange};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -25,9 +25,9 @@ use gpui_kit::{
     WindowBounds, WindowOptions,
 };
 
-use crate::capture::CaptureSession;
+use crate::capture::{Band, CaptureSession};
 use crate::launch::Launch;
-use crate::tracks::{self, series_color};
+use crate::tracks::{self, series_color, AXIS_WIDTH};
 
 struct Shell {
     count: usize,
@@ -581,6 +581,28 @@ impl AnalysisWindow {
         !self.hidden.contains(&self.signal_key(index))
     }
 
+    fn signal_bands(&self, index: usize) -> Vec<StoredBand> {
+        if !self.using_capture() {
+            return Vec::new();
+        }
+        self.session
+            .series
+            .get(index)
+            .map(|series| {
+                series
+                    .bands
+                    .iter()
+                    .map(|band: &Band| StoredBand {
+                        t0: band.t0,
+                        t1: band.t1,
+                        low: band.low,
+                        high: band.high,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn signal_samples(&self, index: usize) -> &[Sample] {
         if self.using_capture() {
             self.session
@@ -654,8 +676,23 @@ impl AnalysisWindow {
             .unwrap_or(640.0)
     }
 
+    fn plot_area(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        let axis = px(AXIS_WIDTH);
+        Bounds {
+            origin: gpui_kit::point(bounds.origin.x + axis, bounds.origin.y),
+            size: gpui_kit::size((bounds.size.width - axis).max(px(1.0)), bounds.size.height),
+        }
+    }
+
+    fn plot_width_px(bounds: Bounds<Pixels>) -> f32 {
+        ((bounds.size.width / px(1.0)) - AXIS_WIDTH).max(1.0)
+    }
+
     fn x_fraction(bounds: Bounds<Pixels>, position: Point<Pixels>) -> Option<f32> {
         if bounds.size.width <= px(0.0) {
+            return None;
+        }
+        if position.x < bounds.origin.x {
             return None;
         }
         let fraction = (position.x - bounds.origin.x) / bounds.size.width;
@@ -1094,7 +1131,7 @@ impl AnalysisWindow {
                 let Some(bounds) = this.plot_bounds.get() else {
                     return;
                 };
-                let width = (bounds.size.width / px(1.0)).max(1.0);
+                let width = Self::plot_width_px(bounds);
                 let dx = event.position.x / px(1.0) - this.drag_origin_x;
                 if dx.abs() > 3.0 {
                     this.drag_moved = true;
@@ -1111,7 +1148,9 @@ impl AnalysisWindow {
                 cx.listener(|this, event: &MouseUpEvent, _, cx| {
                     if this.dragging_plot && !this.drag_moved {
                         if let Some(bounds) = this.plot_bounds.get() {
-                            if let Some(fraction) = Self::x_fraction(bounds, event.position) {
+                            if let Some(fraction) =
+                                Self::x_fraction(Self::plot_area(bounds), event.position)
+                            {
                                 this.seek_fraction(fraction);
                             }
                         }
@@ -1156,11 +1195,13 @@ impl AnalysisWindow {
         }
         let last = visible.len() - 1;
         for (row, index) in visible.into_iter().enumerate() {
+            let bands = self.signal_bands(index);
             stack = stack.child(div().flex_1().min_h(px(72.0)).child(tracks::track_row(
                 self.window_id,
                 index,
                 self.signal_samples(index),
                 &gaps,
+                &bands,
                 view,
                 width,
                 &self.signal_unit(index),
@@ -1172,7 +1213,14 @@ impl AnalysisWindow {
                 muted,
             )));
         }
-        stack
+        let theme = cx.theme();
+        stack.child(tracks::cursor_overlay(
+            view,
+            self.playhead(),
+            self.measures,
+            theme.foreground,
+            theme.yellow,
+        ))
     }
 
     fn overview_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {

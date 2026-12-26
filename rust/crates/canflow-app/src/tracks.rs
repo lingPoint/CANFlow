@@ -5,16 +5,20 @@
 
 use canflow_core::timeutil::format_axis;
 use canflow_core::waveform::{
-    axis_span, chart_slots, chart_spans, ChartSlot, Gap, Sample, TimeRange,
+    axis_span_with_bands, chart_slots, chart_spans_with_bands, ChartSlot, Gap, Sample, StoredBand,
+    TimeRange,
 };
 use gpui_kit::component::chart::LineChart;
 use gpui_kit::component::plot::AxisLabelPlacement;
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::{div, px, relative, App, Hsla, ParentElement, SharedString, Styled};
+use gpui_kit::{
+    canvas, div, point, px, quad, relative, size, App, BorderStyle, Bounds, Hsla, ParentElement,
+    SharedString, Styled, Window,
+};
 
 /// Width of the y-axis label column. Plot pieces stay aligned because every
 /// LineChart in the row uses the same inset: none.
-const AXIS_WIDTH: f32 = 76.0;
+pub const AXIS_WIDTH: f32 = 76.0;
 
 #[derive(Clone)]
 pub struct PlotPoint {
@@ -133,6 +137,7 @@ pub fn track_row(
     signal_index: usize,
     samples: &[Sample],
     gaps: &[Gap],
+    bands: &[StoredBand],
     view: TimeRange,
     width_px: f32,
     unit: &str,
@@ -149,8 +154,8 @@ pub fn track_row(
         width_px.max(32.0)
     };
     let slots = chart_slots(plot_width);
-    let spans = chart_spans(samples, gaps, view, slots, show_band);
-    let (low, high) = axis_span(samples, gaps, view);
+    let spans = chart_spans_with_bands(samples, gaps, view, slots, show_band, bands);
+    let (low, high) = axis_span_with_bands(samples, gaps, view, bands);
     let view_span = view.span().max(1e-12);
     let unit_text: SharedString = unit.to_string().into();
     let name_text: SharedString = name.to_string().into();
@@ -277,6 +282,70 @@ pub fn track_row(
     row.child(plots)
 }
 
+pub fn cursor_overlay(
+    view: TimeRange,
+    playhead: f64,
+    measures: [Option<f64>; 2],
+    playhead_color: Hsla,
+    measure_color: Hsla,
+) -> impl gpui_kit::IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            paint_cursor(
+                bounds,
+                window,
+                view,
+                playhead,
+                measures,
+                playhead_color,
+                measure_color,
+            );
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
+fn paint_cursor(
+    bounds: Bounds<gpui_kit::Pixels>,
+    window: &mut Window,
+    view: TimeRange,
+    playhead: f64,
+    measures: [Option<f64>; 2],
+    playhead_color: Hsla,
+    measure_color: Hsla,
+) {
+    if view.span() <= 0.0 {
+        return;
+    }
+    let plot_left = bounds.origin.x + px(AXIS_WIDTH);
+    let plot_width = (bounds.size.width - px(AXIS_WIDTH)).max(px(1.0));
+    let mut marks = Vec::new();
+    for mark in measures.into_iter().flatten() {
+        marks.push((mark, measure_color));
+    }
+    marks.push((playhead, playhead_color));
+    for (timestamp, color) in marks {
+        if timestamp < view.start || timestamp > view.end {
+            continue;
+        }
+        let fraction = ((timestamp - view.start) / view.span()).clamp(0.0, 1.0) as f32;
+        let x = plot_left + plot_width * fraction;
+        window.paint_quad(quad(
+            Bounds {
+                origin: point(x, bounds.origin.y),
+                size: size(px(1.0), bounds.size.height),
+            },
+            px(0.0),
+            color,
+            px(0.0),
+            color,
+            BorderStyle::Solid,
+        ));
+    }
+}
+
 pub fn overview_chart(
     window_id: usize,
     samples: &[Sample],
@@ -295,6 +364,7 @@ pub fn overview_chart(
         usize::MAX,
         samples,
         gaps,
+        &[],
         domain,
         (width_px - AXIS_WIDTH).max(32.0),
         unit,

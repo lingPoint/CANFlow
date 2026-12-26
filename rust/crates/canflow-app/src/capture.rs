@@ -18,7 +18,6 @@ use canflow_core::waveform::{Gap, Sample, TimeRange};
 static STORE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct Band {
     pub t0: f64,
     pub t1: f64,
@@ -31,7 +30,6 @@ pub struct SeriesSlice {
     pub key: SignalKey,
     pub unit: String,
     pub samples: Vec<Sample>,
-    #[allow(dead_code)]
     pub bands: Vec<Band>,
 }
 
@@ -490,7 +488,7 @@ impl CaptureSession {
                         value: point.sample,
                     })
                     .collect(),
-                bands: bands_from(&points),
+                bands: bands_from(&points, view.end),
                 key,
             });
         }
@@ -623,15 +621,19 @@ impl Drop for CaptureSession {
     }
 }
 
-fn bands_from(points: &[PlotPoint]) -> Vec<Band> {
+fn bands_from(points: &[PlotPoint], end: f64) -> Vec<Band> {
     let mut bands = Vec::new();
-    for pair in points.windows(2) {
-        if pair[0].high > pair[0].low {
+    for (index, point) in points.iter().enumerate() {
+        if point.high > point.low {
+            let t1 = points
+                .get(index + 1)
+                .map(|next| next.timestamp)
+                .unwrap_or(end);
             bands.push(Band {
-                t0: pair[0].timestamp,
-                t1: pair[1].timestamp,
-                low: pair[0].low,
-                high: pair[0].high,
+                t0: point.timestamp,
+                t1,
+                low: point.low,
+                high: point.high,
             });
         }
     }

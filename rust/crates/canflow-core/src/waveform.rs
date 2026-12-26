@@ -166,6 +166,15 @@ pub struct ChartSpan {
     pub highs: Vec<ChartSlot>,
 }
 
+/// Stored min/max for one decimated plot bin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StoredBand {
+    pub t0: f64,
+    pub t1: f64,
+    pub low: f64,
+    pub high: f64,
+}
+
 /// Gap-free pieces of `view`, in time order.
 pub fn visible_spans(view: TimeRange, gaps: &[Gap]) -> Vec<TimeRange> {
     if view.end <= view.start {
@@ -226,45 +235,75 @@ pub fn chart_spans(
     slots: usize,
     with_band: bool,
 ) -> Vec<ChartSpan> {
+    chart_spans_with_bands(samples, gaps, view, slots, with_band, &[])
+}
+
+/// Like [`chart_spans`], but min/max overlays use stored bin extrema when present.
+pub fn chart_spans_with_bands(
+    samples: &[Sample],
+    gaps: &[Gap],
+    view: TimeRange,
+    slots: usize,
+    with_band: bool,
+    bands: &[StoredBand],
+) -> Vec<ChartSpan> {
     let view_span = view.span().max(1e-12);
     let slots = slots.max(2);
     visible_spans(view, gaps)
         .into_iter()
         .filter(|range| range.span() > 0.0)
-        .map(|range| {
+        .filter_map(|range| {
+            let start = first_held_time(samples, gaps, range)?;
+            let range = TimeRange {
+                start,
+                end: range.end,
+            };
+            if range.span() <= 0.0 {
+                return None;
+            }
             let share = (range.span() / view_span).clamp(0.0, 1.0);
             let count = ((slots as f64) * share).round() as usize;
             let count = count.max(2);
             let held = sample_held(samples, gaps, range, count);
+            if held.is_empty() {
+                return None;
+            }
             let (lows, highs) = if with_band {
-                band_slots(samples, range, &held)
+                band_slots(samples, range, &held, bands)
             } else {
                 (Vec::new(), Vec::new())
             };
-            ChartSpan {
+            Some(ChartSpan {
                 range,
                 share,
                 slots: held,
                 lows,
                 highs,
-            }
+            })
         })
-        .filter(|span| !span.slots.is_empty())
         .collect()
+}
+
+fn first_held_time(samples: &[Sample], gaps: &[Gap], range: TimeRange) -> Option<f64> {
+    if value_at(samples, gaps, range.start).is_some() {
+        return Some(range.start);
+    }
+    samples.iter().find_map(|sample| {
+        if sample.t >= range.start
+            && sample.t < range.end
+            && value_at(samples, gaps, sample.t).is_some()
+        {
+            Some(sample.t)
+        } else {
+            None
+        }
+    })
 }
 
 fn sample_held(samples: &[Sample], gaps: &[Gap], range: TimeRange, count: usize) -> Vec<ChartSlot> {
     let count = count.max(2);
     let last = count - 1;
-    let mut held = value_at(samples, gaps, range.start).or_else(|| {
-        samples.iter().find_map(|sample| {
-            if sample.t >= range.start && sample.t < range.end {
-                value_at(samples, gaps, sample.t)
-            } else {
-                None
-            }
-        })
-    });
+    let mut held = value_at(samples, gaps, range.start);
     let Some(_) = held else {
         return Vec::new();
     };
@@ -298,20 +337,29 @@ fn band_slots(
     samples: &[Sample],
     range: TimeRange,
     held: &[ChartSlot],
+    bands: &[StoredBand],
 ) -> (Vec<ChartSlot>, Vec<ChartSlot>) {
     if held.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let buckets = merge_buckets(samples, range, held.len());
+    let buckets = if bands.is_empty() {
+        merge_buckets(samples, range, held.len())
+    } else {
+        Vec::new()
+    };
     let mut lows = Vec::with_capacity(held.len());
     let mut highs = Vec::with_capacity(held.len());
     for slot in held {
-        let bucket = buckets
-            .iter()
-            .min_by(|a, b| (a.t - slot.t).abs().total_cmp(&(b.t - slot.t).abs()));
-        let (low, high) = match bucket {
-            Some(bucket) => (bucket.low, bucket.high),
-            None => (slot.value, slot.value),
+        let (low, high) = if !bands.is_empty() {
+            stored_band_at(bands, slot.t).unwrap_or((slot.value, slot.value))
+        } else {
+            let bucket = buckets
+                .iter()
+                .min_by(|a, b| (a.t - slot.t).abs().total_cmp(&(b.t - slot.t).abs()));
+            match bucket {
+                Some(bucket) => (bucket.low, bucket.high),
+                None => (slot.value, slot.value),
+            }
         };
         lows.push(ChartSlot {
             t: slot.t,
@@ -323,6 +371,56 @@ fn band_slots(
         });
     }
     (lows, highs)
+}
+
+fn stored_band_at(bands: &[StoredBand], timestamp: f64) -> Option<(f64, f64)> {
+    bands.iter().find_map(|band| {
+        if timestamp >= band.t0 && timestamp < band.t1 {
+            Some((band.low, band.high))
+        } else {
+            None
+        }
+    })
+}
+
+/// Expand a y-domain so stored bin extrema stay inside the track.
+pub fn axis_span_with_bands(
+    samples: &[Sample],
+    gaps: &[Gap],
+    view: TimeRange,
+    bands: &[StoredBand],
+) -> (f64, f64) {
+    if bands.is_empty() {
+        return axis_span(samples, gaps, view);
+    }
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    let mut consider = |value: f64| {
+        if value.is_finite() {
+            low = low.min(value);
+            high = high.max(value);
+        }
+    };
+    if let Some(value) = value_at(samples, gaps, view.start) {
+        consider(value);
+    }
+    for sample in samples {
+        if sample.t >= view.start && sample.t <= view.end {
+            consider(sample.value);
+        }
+    }
+    if view.end > view.start {
+        if let Some(value) = value_at(samples, gaps, view.end) {
+            consider(value);
+        }
+    }
+    for band in bands {
+        if band.t1 > view.start && band.t0 < view.end {
+            consider(band.low);
+            consider(band.high);
+        }
+    }
+    pad_axis(low, high)
 }
 
 /// Collapse samples in `range` into at most `buckets` min/max buckets.
@@ -654,5 +752,45 @@ mod tests {
         assert_eq!(spans[0].highs.len(), spans[0].slots.len());
         assert!(chart_slots(10.0) >= 32);
         assert!(chart_slots(4000.0) <= 900);
+    }
+
+    #[test]
+    fn chart_spans_leave_the_lead_in_blank_before_the_first_sample() {
+        let samples = [sample(2.0, 4.0), sample(5.0, 6.0)];
+        let view = TimeRange {
+            start: 0.0,
+            end: 8.0,
+        };
+        let spans = chart_spans(&samples, &[], view, 40, false);
+        assert_eq!(spans.len(), 1);
+        assert!((spans[0].range.start - 2.0).abs() < 1e-9);
+        assert!(spans[0].slots.iter().all(|slot| slot.t >= 2.0 - 1e-9));
+        assert_eq!(spans[0].slots.first().map(|slot| slot.value), Some(4.0));
+    }
+
+    #[test]
+    fn chart_spans_keep_stored_bucket_extrema() {
+        let samples = [sample(0.0, 1.0), sample(1.0, 1.0), sample(2.0, 1.0)];
+        let bands = [StoredBand {
+            t0: 0.0,
+            t1: 2.0,
+            low: 1.0,
+            high: 9.0,
+        }];
+        let view = TimeRange {
+            start: 0.0,
+            end: 2.0,
+        };
+        let spans = chart_spans_with_bands(&samples, &[], view, 20, true, &bands);
+        assert_eq!(spans.len(), 1);
+        assert!(spans[0]
+            .highs
+            .iter()
+            .any(|slot| (slot.value - 9.0).abs() < 1e-9));
+        let recomputed = chart_spans(&samples, &[], view, 20, true);
+        assert!(recomputed[0]
+            .highs
+            .iter()
+            .all(|slot| (slot.value - 1.0).abs() < 1e-9));
     }
 }
