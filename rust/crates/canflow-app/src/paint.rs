@@ -2,6 +2,7 @@
 //!
 //! Step curves, gap hatching, a min–max band and the navigator window are drawn
 //! with GPUI paths. This is not the Argus renderer and does not use a chart crate.
+//! GPUI Kit supplies the window chrome; the plot itself stays on this painter.
 
 use canflow_core::waveform::{
     axis_span, merge_buckets, pad_axis, step_segments, Gap, Sample, TimeRange,
@@ -14,7 +15,7 @@ pub struct DrawnBand {
     pub low: f64,
     pub high: f64,
 }
-use gpui::{point, px, quad, Bounds, Hsla, PathBuilder, Pixels, Point, Window};
+use gpui_kit::{point, px, quad, Bounds, Hsla, PathBuilder, Pixels, Point, Window};
 
 pub fn paint_series(
     bounds: Bounds<Pixels>,
@@ -215,7 +216,7 @@ pub fn paint_navigator(
     let width = (inner.size.width * window_span.width as f32).max(px(8.0));
     let highlight = Bounds {
         origin: point(left, inner.origin.y),
-        size: gpui::size(width, inner.size.height),
+        size: gpui_kit::size(width, inner.size.height),
     };
     window.paint_quad(quad(
         highlight,
@@ -377,14 +378,14 @@ fn stroke_line(
 fn dot(window: &mut Window, center: Point<Pixels>, color: Hsla) {
     let bounds = Bounds {
         origin: point(center.x - px(3.5), center.y - px(3.5)),
-        size: gpui::size(px(7.0), px(7.0)),
+        size: gpui_kit::size(px(7.0), px(7.0)),
     };
     window.paint_quad(quad(
         bounds,
         px(3.5),
         color,
         px(0.0),
-        gpui::transparent_black(),
+        gpui_kit::transparent_black(),
         Default::default(),
     ));
 }
@@ -421,7 +422,7 @@ fn hatch(bounds: Bounds<Pixels>, window: &mut Window, view: TimeRange, gap: Gap)
 fn inset(bounds: Bounds<Pixels>, pad: Pixels) -> Bounds<Pixels> {
     Bounds {
         origin: point(bounds.origin.x + pad, bounds.origin.y + pad),
-        size: gpui::size(
+        size: gpui_kit::size(
             (bounds.size.width - pad * 2.0).max(px(0.0)),
             (bounds.size.height - pad * 2.0).max(px(0.0)),
         ),

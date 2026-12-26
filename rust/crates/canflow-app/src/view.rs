@@ -9,11 +9,15 @@ use canflow_core::demo::{history_capture, DemoCapture};
 use canflow_core::replay::{Playback, Transport};
 use canflow_core::timeutil::{format_axis, format_playhead};
 use canflow_core::waveform::{self, even_ticks, Gap, Sample, TimeRange};
-use gpui::{
-    canvas, div, prelude::*, px, rgb, size, App, Application, Bounds, Context, FocusHandle, Global,
+use gpui_kit::component::{
+    button::{Button, ButtonVariants as _},
+    Selectable as _, Sizable as _, Theme, ThemeMode,
+};
+use gpui_kit::{
+    canvas, div, prelude::*, px, rgb, size, App, Bounds, Context, FocusHandle, Global,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Render, ScrollWheelEvent, Styled, TitlebarOptions, Window,
-    WindowBounds, WindowOptions,
+    MouseUpEvent, ParentElement, Pixels, Render, ScrollEvent, SharedString, Styled,
+    TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 
 use crate::capture::CaptureSession;
@@ -27,21 +31,25 @@ struct Shell {
 impl Global for Shell {}
 
 pub fn run(launch: Launch) {
-    Application::new().run(move |cx: &mut App| {
-        cx.set_global(Shell { count: 0 });
-        open_analysis(cx, launch);
-        open_analysis(cx, Launch::default());
-        cx.activate(true);
-    });
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx: &mut App| {
+            gpui_kit::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
+            cx.set_global(Shell { count: 0 });
+            open_analysis(cx, launch);
+            open_analysis(cx, Launch::default());
+            cx.activate(true);
+        });
 }
 
 fn open_analysis(cx: &mut App, launch: Launch) {
     bump_shell(cx, 1);
     let options = window_options(cx);
-    cx.open_window(options, |window, cx| {
+    gpui_kit::open_window(options, cx, move |window, cx| {
         cx.new(|cx| AnalysisWindow::new(window, cx, launch))
     })
-    .expect("打开分析窗口");
+    .detach_and_log_err(cx);
 }
 
 fn window_options(cx: &mut App) -> WindowOptions {
@@ -79,10 +87,13 @@ fn shell_count(cx: &App) -> usize {
 }
 
 fn live_windows(cx: &App) -> usize {
-    cx.window_stack()
+    // Kit opens windows asynchronously, so the platform stack can lag behind
+    // the analysis windows this process has already asked to open.
+    let stacked = cx
+        .window_stack()
         .map(|stack| stack.len())
-        .filter(|count| *count > 0)
-        .unwrap_or_else(|| shell_count(cx))
+        .unwrap_or(0);
+    stacked.max(cx.windows().len()).max(shell_count(cx))
 }
 
 struct AnalysisWindow {
@@ -102,7 +113,7 @@ struct AnalysisWindow {
     plot_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     nav_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     dragging_nav: bool,
-    _release: gpui::Subscription,
+    _release: gpui_kit::Subscription,
 }
 
 impl AnalysisWindow {
@@ -501,7 +512,7 @@ impl Render for AnalysisWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.focused_once {
             self.focused_once = true;
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         let playing = matches!(self.playback.transport, Transport::Playing { .. });
         if self.session.poll() {
@@ -621,11 +632,11 @@ impl Render for AnalysisWindow {
                                     }
                                 }),
                             )
-                            .on_scroll_wheel(cx.listener(
-                                |this, event: &ScrollWheelEvent, _, cx| {
+                            .on_scroll(cx.listener(
+                                |this, event: &ScrollEvent, _, cx| {
                                     let delta = match event.delta {
-                                        gpui::ScrollDelta::Pixels(pixels) => pixels.y / px(1.0),
-                                        gpui::ScrollDelta::Lines(lines) => lines.y * 16.0,
+                                        gpui_kit::ScrollDelta::Pixels(pixels) => pixels.y / px(1.0),
+                                        gpui_kit::ScrollDelta::Lines(lines) => lines.y * 16.0,
                                     };
                                     if delta.abs() < 0.1 {
                                         return;
@@ -689,33 +700,33 @@ impl AnalysisWindow {
                         div()
                             .flex()
                             .gap(px(6.0))
-                            .child(button("导入 BLF", false, cx, |this, cx| {
+                            .child(button("import-blf", "导入 BLF", false, cx, |this, cx| {
                                 this.pick_blf();
                                 cx.notify();
                             }))
-                            .child(button("配置 DBC", false, cx, |this, cx| {
+                            .child(button("config-dbc", "配置 DBC", false, cx, |this, cx| {
                                 this.pick_dbc();
                                 cx.notify();
                             }))
-                            .child(button("DBC 通道", false, cx, |this, cx| {
+                            .child(button("dbc-channel", "DBC 通道", false, cx, |this, cx| {
                                 this.dbc_channel = (this.dbc_channel + 1) % 4;
                                 this.status =
                                     format!("下一个 DBC 将配置到通道 {}", this.dbc_channel);
                                 cx.notify();
                             }))
-                            .child(button("打开项目", false, cx, |this, cx| {
+                            .child(button("open-project", "打开项目", false, cx, |this, cx| {
                                 this.pick_project();
                                 cx.notify();
                             }))
-                            .child(button("保存项目", false, cx, |this, cx| {
+                            .child(button("save-project", "保存项目", false, cx, |this, cx| {
                                 this.save_project_as();
                                 cx.notify();
                             }))
-                            .child(button("导入信号组", false, cx, |this, cx| {
+                            .child(button("import-group", "导入信号组", false, cx, |this, cx| {
                                 this.pick_group();
                                 cx.notify();
                             }))
-                            .child(button("导出信号组", false, cx, |this, cx| {
+                            .child(button("export-group", "导出信号组", false, cx, |this, cx| {
                                 this.save_group_as();
                                 cx.notify();
                             })),
@@ -726,6 +737,7 @@ impl AnalysisWindow {
                     .flex()
                     .gap(px(6.0))
                     .child(button(
+                        "play",
                         if playing { "暂停" } else { "回放" },
                         playing,
                         cx,
@@ -734,27 +746,28 @@ impl AnalysisWindow {
                             cx.notify();
                         },
                     ))
-                    .child(button("停止", false, cx, |this, cx| {
+                    .child(button("stop", "停止", false, cx, |this, cx| {
                         this.session.stop_decode();
                         this.playback.stop();
                         this.playback.seek(this.domain().start);
                         this.set_status("已停止");
                         cx.notify();
                     }))
-                    .child(button("放大", false, cx, |this, cx| {
+                    .child(button("zoom-in", "放大", false, cx, |this, cx| {
                         this.zoom(0.8);
                         cx.notify();
                     }))
-                    .child(button("缩小", false, cx, |this, cx| {
+                    .child(button("zoom-out", "缩小", false, cx, |this, cx| {
                         this.zoom(1.25);
                         cx.notify();
                     }))
-                    .child(button("全程", false, cx, |this, cx| {
+                    .child(button("fit", "全程", false, cx, |this, cx| {
                         this.view = this.demo.domain;
                         this.describe_playhead();
                         cx.notify();
                     }))
                     .child(button(
+                        "band",
                         if self.show_band {
                             "最小–最大 开"
                         } else {
@@ -768,6 +781,7 @@ impl AnalysisWindow {
                         },
                     ))
                     .child(button(
+                        "measure",
                         if self.measure_armed {
                             "测量间隔 开"
                         } else {
@@ -1022,22 +1036,15 @@ impl AnalysisWindow {
 }
 
 fn button(
-    label: &'static str,
+    id: &'static str,
+    label: impl Into<SharedString>,
     active: bool,
     cx: &mut Context<AnalysisWindow>,
     on_click: impl Fn(&mut AnalysisWindow, &mut Context<AnalysisWindow>) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(label)
-        .px(px(10.0))
-        .py(px(4.0))
-        .rounded_md()
-        .text_size(px(12.0))
-        .bg(if active { rgb(0x1d3a42) } else { rgb(0x262a30) })
-        .cursor_pointer()
-        .child(label)
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _: &MouseDownEvent, _, cx| on_click(this, cx)),
-        )
+) -> Button {
+    let mut control = Button::new(id).small().label(label).selected(active);
+    if active {
+        control = control.primary();
+    }
+    control.on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
 }

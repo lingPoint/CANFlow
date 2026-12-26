@@ -8,7 +8,7 @@ English: this directory is the **start** of a GPUI desktop rewrite. It does not 
 
 ## 构建
 
-需要 Rust stable（1.85 或更新；`rust-toolchain.toml` 指向 stable）。在 Linux 上检查 GPUI 需要 Wayland、X11、Vulkan 和 fontconfig 的开发包；`cargo test --workspace` 还要能链接 `libxkbcommon-x11`。
+需要 Rust stable（1.100 或更新；`rust-toolchain.toml` 指向 stable）。GPUI Kit 1.1.0 的依赖图用到 `str::trim_prefix`，因此 1.85 不够。在 Linux 上检查 GPUI 需要 Wayland、X11、Vulkan 和 fontconfig 的开发包；`cargo test --workspace` 还要能链接 `libxkbcommon-x11`。
 
 ```bash
 cd rust
@@ -19,7 +19,7 @@ cargo run -p canflow-app
 
 `cargo test` 覆盖核心库：BLF 读写、容器时间索引、DBC 解码、SQLite 样本库、多文件回放计划和阶梯曲线几何。界面 crate 在没有显示器的环境里用 `cargo check` 即可；曲线几何不依赖窗口。
 
-Linux 上 GPUI 0.2.2 经过 `zed-async-tar` 依赖 `xattr 0.2.3`，而后者仍使用 `libc` 0.2.190 起已删除的 `ENOATTR`。`Cargo.lock` 因此把 `libc` 固定在 0.2.189、`mio` 固定在 1.2.4。在 GPUI 这条依赖链更新之前，不要单独升这两个版本。
+分析窗口依赖 [GPUI Kit 1.1.0](https://crates.io/crates/gpui-kit)。它锁定官方 GPUI 0.3.0，并带上 `gpui-component` 与默认图标。应用只声明 `gpui-kit`，通过 `gpui_kit::*` 使用 GPUI。
 
 `cargo run -p canflow-app` 打开两个独立分析窗口。没有文件时使用合成轨迹。打开真实记录：
 
@@ -42,7 +42,7 @@ cargo run -p canflow-app -- --help
   - **工程与信号组**：读写 schema_version 1 的 `.canflow.json` / `.canflow-signals.json`。未知字段原样保留。版本不是 1 就报错，不静默丢字段。
   - **窗口集合**：默认打开两个独立分析窗口；Ctrl+W 不能关掉最后一个。Ctrl+Shift+N 再开一个，Ctrl+Tab 在平台返回的窗口列表上切换。
   - **解码线程**：选定信号在后台写入 SQLite。可在容器和样本批次之间停止。单个超大容器的解压还不能从中间打断。
-- `crates/canflow-app`：GPUI 分析窗口，自定义绘制（不用 gpui-d3rs）：
+- `crates/canflow-app`：GPUI Kit 分析窗口。工具栏按钮来自 Kit；曲线仍自定义绘制（不用 gpui-d3rs，也不改用 Kit 的通用折线图）：
   - 深色底
   - 顶部读数：色块、信号名、播放头处的当前值
   - 青色阶梯线和半透明填充、淡竖网格、底部时间
@@ -56,7 +56,7 @@ cargo run -p canflow-app -- --help
 
 阶梯是 CAN 信号的画法。实时页那种单调三次贝塞尔曲线不用于这里。
 
-界面只参考了 Argus 历史曲线的公开说明（阶梯、空档、最小最大、导航条、读数标签）。没有复制 Argus 或 GPUI Kit 的源码。
+界面只参考了 Argus 历史曲线的公开说明（阶梯、空档、最小最大、导航条、读数标签）。没有复制 Argus 或 GPUI Kit 的源码。窗口通过 crates.io 上的 `gpui-kit` 使用 Kit 组件。
 
 ## 和 Python 3.1.4 对齐、以后怎么做黄金对照
 

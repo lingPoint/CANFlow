@@ -3,7 +3,7 @@ name = "canflow-app"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "CANFlow GPUI analysis window (first Rust milestone)"
+description = "CANFlow GPUI Kit analysis window (first Rust milestone)"
 license-file = "../../../LICENSE.md"
 
 [[bin]]
@@ -12,5 +12,5 @@ path = "src/main.rs"
 
 [dependencies]
 canflow-core = { path = "../canflow-core" }
-gpui = "0.2.2"
+gpui-kit = "1.1.0"
 rfd = "0.15"
