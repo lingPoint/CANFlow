@@ -92,6 +92,33 @@ pub fn read_frames(path: &Path) -> Result<Vec<RecordedFrame>> {
     Ok(frames_from_file(&file))
 }
 
+/// Keep only the last `limit` frames across `paths`, in file order.
+///
+/// The raw-frame panel shows that tail. Holding every frame first would grow
+/// with the whole capture.
+pub fn read_frame_tail(paths: &[std::path::PathBuf], limit: usize) -> Result<Vec<RecordedFrame>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut tail = std::collections::VecDeque::with_capacity(limit);
+    for path in paths {
+        let file = BlfFile::open(path).map_err(display_error)?;
+        let origin = header_origin(&file.header);
+        for object in &file.objects {
+            let Some(frame) = frame_from_object(object, origin) else {
+                continue;
+            };
+            if tail.len() == limit {
+                tail.pop_front();
+            }
+            tail.push_back(frame);
+        }
+    }
+    let mut frames: Vec<RecordedFrame> = tail.into();
+    frames.sort_by(|left, right| left.timestamp.total_cmp(&right.timestamp));
+    Ok(frames)
+}
+
 pub fn index_containers(path: &Path) -> Result<ContainerIndex> {
     let signature = file_signature(path)?;
     let mut file = File::open(path)?;
@@ -676,6 +703,28 @@ mod tests {
         assert!(frames[1].fd);
         assert_eq!(frames[1].data, vec![0xAA, 0xBB, 0xCC, 0xDD]);
         assert!((frames[1].timestamp - (origin + 3.0)).abs() < 1e-6);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn frame_tail_keeps_only_the_last_frames() {
+        let path = temp_path("tail");
+        let drafts: Vec<FrameDraft> = (0..5)
+            .map(|index| FrameDraft {
+                offset_ns: (index + 1) * 1_000_000_000,
+                channel: 0,
+                id: 0x20 + index as u32,
+                extended: false,
+                fd: false,
+                remote: false,
+                data: vec![index as u8],
+            })
+            .collect();
+        write_log_file(&path, start(), &drafts, false, None).unwrap();
+        let tail = read_frame_tail(&[path.clone()], 2).unwrap();
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[0].id, 0x23);
+        assert_eq!(tail[1].id, 0x24);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

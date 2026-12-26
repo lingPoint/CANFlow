@@ -270,15 +270,66 @@ pub fn inspect_file(path: &Path) -> Result<CaptureFile> {
 pub fn prepare_sequence(paths: &[PathBuf]) -> Result<ReplayPlan> {
     let mut seen = Vec::new();
     let mut files = Vec::new();
+    let mut silence = Vec::new();
     for path in paths {
         let identity = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
         if seen.iter().any(|have: &PathBuf| have == &identity) {
             continue;
         }
         seen.push(identity.clone());
-        files.push(inspect_file(&identity)?);
+        let frames = blf::read_frames(&identity)?;
+        silence.extend(gaps_in_frames(&identity, &frames));
+        files.push(inspect_frames(&identity, &frames)?);
     }
-    plan_replays(files)
+    let mut plan = plan_replays(files)?;
+    plan.gaps.extend(silence);
+    plan.gaps
+        .sort_by(|left, right| left.start.total_cmp(&right.start));
+    Ok(plan)
+}
+
+/// A capture is silent when consecutive frames jump farther than the bus cadence.
+///
+/// The previous sample still holds up to the gap. The gap itself stays empty so
+/// a later step chart can break the line instead of drawing across the hole.
+fn gaps_in_frames(path: &Path, frames: &[RecordedFrame]) -> Vec<ReplayGap> {
+    let mut times: Vec<f64> = frames
+        .iter()
+        .map(|frame| frame.timestamp)
+        .filter(|timestamp| timestamp.is_finite())
+        .collect();
+    times.sort_by(|left, right| left.total_cmp(right));
+    times.dedup();
+    if times.len() < 3 {
+        return Vec::new();
+    }
+    let mut deltas: Vec<f64> = times
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .filter(|delta| *delta > 0.0)
+        .collect();
+    if deltas.is_empty() {
+        return Vec::new();
+    }
+    deltas.sort_by(|left, right| left.total_cmp(right));
+    let median = deltas[deltas.len() / 2];
+    let threshold = (median * 10.0).max(1.0);
+    let mut gaps = Vec::new();
+    for pair in times.windows(2) {
+        let delta = pair[1] - pair[0];
+        if delta > threshold {
+            let start = pair[0] + 1e-6;
+            if pair[1] > start {
+                gaps.push(ReplayGap {
+                    start,
+                    end: pair[1],
+                    after: path.to_path_buf(),
+                    before: path.to_path_buf(),
+                });
+            }
+        }
+    }
+    gaps
 }
 
 #[cfg(test)]
@@ -321,6 +372,34 @@ mod tests {
         let message = overlap.unwrap_err().to_string();
         assert!(message.contains("时间重叠"), "{message}");
         assert!(message.contains("a.blf"), "{message}");
+    }
+
+    #[test]
+    fn silence_inside_one_file_becomes_a_gap() {
+        let path = PathBuf::from("capture.blf");
+        let mut frames = Vec::new();
+        for index in 0..12 {
+            frames.push(RecordedFrame {
+                timestamp: index as f64 * 0.1,
+                channel: 0,
+                id: 0x100,
+                extended: false,
+                fd: false,
+                data: vec![0],
+            });
+        }
+        frames.push(RecordedFrame {
+            timestamp: 4.5,
+            channel: 0,
+            id: 0x100,
+            extended: false,
+            fd: false,
+            data: vec![0],
+        });
+        let gaps = gaps_in_frames(&path, &frames);
+        assert_eq!(gaps.len(), 1);
+        assert!(gaps[0].start > 1.1 && gaps[0].start < 1.2);
+        assert_eq!(gaps[0].end, 4.5);
     }
 
     #[test]
