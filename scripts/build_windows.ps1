@@ -1,3 +1,4 @@
+# Historical local Python EXE packager. CI no longer compiles CANFlow.exe.
 param(
     [string]$OutputDirectory = 'dist',
     [string]$WorkDirectory = 'build'

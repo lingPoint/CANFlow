@@ -86,7 +86,7 @@ cargo run -p canflow-app -- --version
 
 ## Windows 包
 
-English: this is the Windows zip of the GPUI app, `canflow-rs.exe` inside `canflow-rs-windows-x86_64.zip`. A matching `v*` tag publishes that zip as the latest release. The Python workflow [`.github/workflows/build-windows-exe.yml`](../.github/workflows/build-windows-exe.yml) builds `CANFlow.exe` as a workflow artifact only and publishes no GitHub release. The existing [v3.1.4](https://github.com/lingPoint/CANFlow/releases/tag/v3.1.4) Python release is unchanged.
+English: this is the Windows zip of the GPUI app, `canflow-rs.exe` inside `canflow-rs-windows-x86_64.zip`. A matching `v*` tag publishes that zip as the latest release. CI no longer compiles the Python `CANFlow.exe`. The existing [v3.1.4](https://github.com/lingPoint/CANFlow/releases/tag/v3.1.4) Python release is unchanged.
 
 在 Windows 上打包（Linux 上不能编出这个 EXE；GPUI 的 release 构建要用 Windows SDK 里的 `fxc.exe` 把 HLSL 编进程序，并用 MSVC 链接）。需要：
 
@@ -105,12 +105,12 @@ English: this is the Windows zip of the GPUI app, `canflow-rs.exe` inside `canfl
 
 本地 `cargo run -p canflow-app` 的程序名仍是 `canflow`。打进 zip 时改名为 `canflow-rs.exe`，避免和 Python 版的 `CANFlow.exe` 弄混。Release 构建是 Windows GUI 子系统：双击不会弹出控制台；在已有控制台里运行 `canflow-rs.exe --help` 或 `--version` 仍会打印用法或版本。
 
-CI 分成两条，都跑在 `windows-latest` 上，和 Python 的 `Build Windows EXE` 分开：
+CI 只有这两条 GPUI Windows 流程，都跑在 `windows-latest` 上。分支推送和手动运行都不再编译 Python `CANFlow.exe`。
 
 - 预览包是 [`.github/workflows/build-rust-windows.yml`](../.github/workflows/build-rust-windows.yml)。改动 `rust/`、上述脚本或这个 workflow 的 pull request，以及推到 `main` 的同类提交，会编译并上传工件 `canflow-rs-windows-x86_64-<完整 SHA>`。Pull request 只上传工件，不创建 GitHub Release。
 - 推到 `main`，或在 Actions 里手动运行 **Build Rust Windows package**（`workflow_dispatch`），还会发布预发布版本。标签是 `canflow-rs-<完整 SHA>`，标题是 `CANFlow GPUI preview <短 SHA>`，标记为 prerelease，并且 `--latest=false`。这些预发布可以随后用匹配的 `v*` 标签做成正式 GPUI 发布。
 - 正式发布是 [`.github/workflows/release-gpui-windows.yml`](../.github/workflows/release-gpui-windows.yml)。推送 `v*` 标签时，标签必须等于 `canflow-app` 的版本（当前 `v3.2.0`），然后把同一份 `canflow-rs-windows-x86_64.zip` 发布为 latest。发布说明是 `docs/releases/<版本>.md`。
-- Python 的 `Build Windows EXE` 只编译并上传工件 `CANFlow.exe`，不创建任何 GitHub Release，包括 `build-<SHA>` 预发布。已有的 [v3.1.4](https://github.com/lingPoint/CANFlow/releases/tag/v3.1.4) 保持不动。
+- 已有的 Python [v3.1.4](https://github.com/lingPoint/CANFlow/releases/tag/v3.1.4) 保持不动。
 
 手动触发预览：打开仓库的 Actions → **Build Rust Windows package** → Run workflow，选中要构建的分支。跑完后，该次运行的 Artifacts 里有 zip；除 pull request 事件外，同一提交还会出现在 Releases 的预发布列表中。
 

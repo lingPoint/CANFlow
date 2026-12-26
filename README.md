@@ -39,7 +39,7 @@ python -m venv .venv
 .venv\Scripts\python.exe run.py
 ```
 
-上一版 Python 产品发布仍是 [v3.1.4](https://github.com/lingPoint/CANFlow/releases/tag/v3.1.4) 的 `CANFlow.exe`。Python 版本不再更新，也不再发布任何 GitHub Release，包括原来的 `build-<提交>` 预发布。已有的 v3.1.4 发布保持不动。
+上一版 Python 产品发布仍是 [v3.1.4](https://github.com/lingPoint/CANFlow/releases/tag/v3.1.4) 的 `CANFlow.exe`。Python 版本不再更新、不再编译，也不再发布任何 GitHub Release，包括原来的 `build-<提交>` 预发布。已有的 v3.1.4 发布保持不动。分支推送和手动运行 Actions 都不再构建 Python `CANFlow.exe`。
 
 本地打包 GPUI zip：
 
@@ -47,16 +47,7 @@ python -m venv .venv
 ./scripts/build_rust_windows.ps1
 ```
 
-产物是 `rust/dist/canflow-rs-windows-x86_64.zip`。本地打包 Python EXE 时，在安装依赖和 PyInstaller 后使用以下命令；构建脚本会隔离其他软件的 DLL 路径：
-
-```powershell
-.venv\Scripts\Activate.ps1
-python -m pip install -r requirements-dev.txt "pyinstaller>=6.10,<7"
-./scripts/build_windows.ps1
-python scripts/smoke_exe.py dist/CANFlow.exe
-```
-
-
+产物是 `rust/dist/canflow-rs-windows-x86_64.zip`。
 
 ## 使用（Python 3.1.4 源码界面）
 
