@@ -1,5 +1,6 @@
-# Windows package for the Rust/GPUI app (canflow-rs.exe).
-# Does not build CANFlow.exe and does not publish v* or the Python 3.1.4 release.
+# Windows package for the GPUI app (canflow-rs.exe).
+# Preview builds on main stay prereleases. A matching v* tag is published by
+# .github/workflows/release-gpui-windows.yml as the latest release.
 name: Build Rust Windows package
 
 on:
@@ -9,6 +10,8 @@ on:
       - 'scripts/build_rust_windows.ps1'
       - 'scripts/publish_rust_windows_release.ps1'
       - '.github/workflows/build-rust-windows.yml'
+      - '.github/workflows/release-gpui-windows.yml'
+      - 'docs/releases/**'
       - 'LICENSE.md'
   push:
     branches:
@@ -18,6 +21,8 @@ on:
       - 'scripts/build_rust_windows.ps1'
       - 'scripts/publish_rust_windows_release.ps1'
       - '.github/workflows/build-rust-windows.yml'
+      - '.github/workflows/release-gpui-windows.yml'
+      - 'docs/releases/**'
       - 'LICENSE.md'
   workflow_dispatch:
 
@@ -66,7 +71,7 @@ jobs:
           path: rust/dist/canflow-rs-windows-x86_64.zip
           if-no-files-found: error
 
-      - name: Publish Rust preview prerelease
+      - name: Publish GPUI preview prerelease
         if: github.event_name != 'pull_request' && github.repository == 'lingPoint/CANFlow'
         shell: pwsh
         env:

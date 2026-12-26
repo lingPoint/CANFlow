@@ -1,5 +1,7 @@
-# Publish canflow-rs-windows-x86_64.zip as a prerelease.
-# Never creates a v* tag and never updates the Python CANFlow 3.1.4 release.
+# Publish canflow-rs-windows-x86_64.zip.
+# A v* tag that matches the canflow-app version becomes the latest GPUI release.
+# Push-to-main and workflow_dispatch builds stay prereleases and can become a
+# later formal GPUI release. Never updates the existing Python v3.1.4 release.
 
 param(
     [Parameter(Mandatory = $true)]
@@ -19,9 +21,31 @@ if (-not $env:GITHUB_SHA -or $env:GITHUB_SHA.Length -lt 40) {
     throw 'GITHUB_SHA is missing. This script publishes from GitHub Actions only.'
 }
 
-$tag = "canflow-rs-$($env:GITHUB_SHA)"
-if ($tag -like 'v*' -or $env:GITHUB_REF_NAME -like 'v*' -or $tag -eq 'v3.1.4' -or $env:GITHUB_REF_NAME -eq 'v3.1.4') {
-    throw "Refusing to publish tag '$tag' for ref '$($env:GITHUB_REF_NAME)'. Python v* releases, including v3.1.4, stay untouched."
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$cargoToml = Join-Path $root 'rust\crates\canflow-app\Cargo.toml'
+$versionMatch = Select-String -LiteralPath $cargoToml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+if (-not $versionMatch) {
+    throw "Could not read the GPUI version from $cargoToml"
+}
+$version = $versionMatch.Matches[0].Groups[1].Value
+if ($version -notmatch '^\d+\.\d+\.\d+$') {
+    throw "GPUI app version '$version' is not a formal x.y.z version"
+}
+
+$formal = $env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -like 'v*'
+if ($formal) {
+    if ($env:GITHUB_REF_NAME -ne "v$version") {
+        throw "Version tag $($env:GITHUB_REF_NAME) does not match GPUI canflow-app version $version"
+    }
+    if ($env:GITHUB_REF_NAME -eq 'v3.1.4') {
+        throw 'Refusing to update the existing Python v3.1.4 release.'
+    }
+    $tag = $env:GITHUB_REF_NAME
+} else {
+    $tag = "canflow-rs-$($env:GITHUB_SHA)"
+    if ($tag -like 'v*' -or $env:GITHUB_REF_NAME -like 'v*') {
+        throw "Preview publish refuses tag '$tag' for ref '$($env:GITHUB_REF_NAME)'. Formal v* tags use the matching GPUI version."
+    }
 }
 
 $zipItem = Get-Item -LiteralPath $ZipPath
@@ -46,27 +70,43 @@ try {
     $archive.Dispose()
 }
 
-$notes = @"
-Windows zip of the Rust/GPUI desktop app (``canflow-rs.exe``).
+if ($formal) {
+    $notesPath = Join-Path $root "docs\releases\$version.md"
+    if (-not (Test-Path -LiteralPath $notesPath)) {
+        throw "Formal release notes are missing: docs/releases/$version.md"
+    }
+    $title = "CANFlow $tag"
+    $releaseFlags = @('--verify-tag', '--latest')
+    $notesFlags = @('--notes-file', $notesPath)
+} else {
+    $notes = @"
+Windows zip of the GPUI desktop app (``canflow-rs.exe``) from commit ``$env:GITHUB_SHA``.
 
-This is not CANFlow 3.1.4 and it does not replace ``CANFlow.exe``.
-The Python product release stays at https://github.com/lingPoint/CANFlow/releases/tag/v3.1.4
+This preview is a prerelease. A later ``v*`` tag that matches the GPUI app version publishes this same zip as the formal latest release.
+
+The previous Python product release stays at https://github.com/lingPoint/CANFlow/releases/tag/v3.1.4
 
 Offline replay only. The zip contains no BLF or DBC files.
 License: PolyForm Noncommercial 1.0.0.
 "@
+    $title = "CANFlow GPUI preview $($env:GITHUB_SHA.Substring(0, 7))"
+    $releaseFlags = @('--prerelease', '--latest=false')
+    $notesFlags = @('--notes', $notes)
+}
 
 gh release view $tag *> $null
 if ($LASTEXITCODE -ne 0) {
     gh release create $tag $zipItem.FullName `
         --repo $env:GITHUB_REPOSITORY `
         --target $env:GITHUB_SHA `
-        --title "CANFlow Rust preview $($env:GITHUB_SHA.Substring(0, 7)) (not 3.1.4)" `
-        --notes $notes `
-        --prerelease `
-        --latest=false
+        --title $title `
+        @notesFlags `
+        @releaseFlags
     if ($LASTEXITCODE -ne 0) { throw "gh release create failed for $tag" }
 } else {
+    if ($tag -eq 'v3.1.4') {
+        throw 'Refusing to update the existing Python v3.1.4 release.'
+    }
     gh release upload $tag $zipItem.FullName --clobber --repo $env:GITHUB_REPOSITORY
     if ($LASTEXITCODE -ne 0) { throw "gh release upload failed for $tag" }
 }
@@ -75,8 +115,9 @@ $url = gh release view $tag --repo $env:GITHUB_REPOSITORY --json url,isPrereleas
 if ($LASTEXITCODE -ne 0) { throw "gh release view failed for $tag" }
 Write-Host $url
 if ($env:GITHUB_STEP_SUMMARY) {
+    $kind = if ($formal) { "Formal latest GPUI release" } else { "Prerelease preview (can become a formal GPUI release)" }
     @"
 
-Prerelease (not latest, not v3.1.4): $url
+$kind`: $url
 "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 }

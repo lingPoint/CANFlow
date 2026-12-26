@@ -23,6 +23,7 @@ where
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--help" | "-h" => return Err(help()),
+            "--version" | "-V" => return Err(version()),
             "--blf" => launch.blf.push(PathBuf::from(need(&mut args, "--blf")?)),
             "--project" => launch.project = Some(PathBuf::from(need(&mut args, "--project")?)),
             "--group" => launch.group = Some(PathBuf::from(need(&mut args, "--group")?)),
@@ -47,6 +48,10 @@ pub fn help() -> String {
     "canflow [--blf 文件.blf ...] [--dbc 通道:文件.dbc] [--project 工程.canflow.json] [--group 信号组.canflow-signals.json]\n\
      未给文件时窗口停在导入 BLF。多个 BLF 按首帧时间串联，时间重叠会被拒绝。"
         .into()
+}
+
+pub fn version() -> String {
+    format!("canflow {}", env!("CARGO_PKG_VERSION"))
 }
 
 fn need<I>(args: &mut std::iter::Peekable<I>, flag: &str) -> Result<String, String>
@@ -76,5 +81,12 @@ mod tests {
         assert_eq!(launch.blf.len(), 2);
         assert_eq!(launch.dbc, vec![(1, "bus.dbc".into())]);
         assert_eq!(launch.project.unwrap(), PathBuf::from("car.canflow.json"));
+    }
+
+    #[test]
+    fn version_flag_reports_package_version() {
+        assert_eq!(parse(["--version".into()]).unwrap_err(), version());
+        assert_eq!(version(), format!("canflow {}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(env!("CARGO_PKG_VERSION"), "3.2.0");
     }
 }

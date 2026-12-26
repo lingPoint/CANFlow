@@ -1,6 +1,6 @@
 ![CANFlow Logo](img/canflow-logo.svg)
 
-# CANFlow v3.1.4
+# CANFlow v3.2.0
 
 CANFlow 是 Windows 桌面 CAN / CAN FD 离线分析工具。多份记录可在独立窗口中对照，多段 BLF 可在同一窗口串联回放；录制工具继续采集时，也可以回看已保存的历史文件。
 
@@ -29,7 +29,9 @@ CANFlow 是 Windows 桌面 CAN / CAN FD 离线分析工具。多份记录可在�
 
 ## 启动
 
-需要 Python 3.10 或更新版本。在项目目录执行：
+正式 Windows 发布是 GPUI 桌面版。从 [Releases](https://github.com/lingPoint/CANFlow/releases) 下载 `canflow-rs-windows-x86_64.zip`，解压后运行 `canflow-rs.exe`。版本标签必须等于 GPUI 应用版本（当前为 `v3.2.0`），并发布该 zip 为 latest。推到 `main` 的 GPUI 构建仍是预发布，标签为 `canflow-rs-<提交>`。压缩包不包含 BLF 或 DBC 文件，请自行选择本地记录和配置。窗口操作见 [rust/README.md](rust/README.md)。
+
+仓库里仍保留 Python 3.1.4 源码。需要 Python 3.10 或更新版本时，在项目目录执行：
 
 ```powershell
 python -m venv .venv
@@ -37,9 +39,15 @@ python -m venv .venv
 .venv\Scripts\python.exe run.py
 ```
 
-无需安装 Python 时，可从 [Releases](https://github.com/lingPoint/CANFlow/releases) 下载 `CANFlow.exe`。版本标签（如 `v3.0.1`）会触发 Windows 测试、打包并发布正式版本；分支提交仍生成以提交 SHA 命名的预发布版本。EXE 不包含 BLF 或 DBC 文件，请自行选择本地记录和配置。
+上一版 Python 产品发布仍是 [v3.1.4](https://github.com/lingPoint/CANFlow/releases/tag/v3.1.4) 的 `CANFlow.exe`。Python 工作流不再把 `v*` 标签发布为 latest。分支提交仍可生成以提交 SHA 命名的 Python 预发布。
 
-本地打包时，在安装依赖和 PyInstaller 后使用以下命令；构建脚本会隔离其他软件的 DLL 路径：
+本地打包 GPUI zip：
+
+```powershell
+./scripts/build_rust_windows.ps1
+```
+
+产物是 `rust/dist/canflow-rs-windows-x86_64.zip`。本地打包 Python EXE 时，在安装依赖和 PyInstaller 后使用以下命令；构建脚本会隔离其他软件的 DLL 路径：
 
 ```powershell
 .venv\Scripts\Activate.ps1
@@ -50,7 +58,7 @@ python scripts/smoke_exe.py dist/CANFlow.exe
 
 
 
-## 使用
+## 使用（Python 3.1.4 源码界面）
 
 1. 点击分析窗口或顶部“操作对象”切换当前窗口，蓝色边框与“当前”标识表示选中。通过“新增窗口”“关闭窗口”管理窗口。
 2. 点击“导入 BLF”添加记录，“停止”可取消预检；失败或取消不影响已有文件。“文件管理”可查看或清空记录。
@@ -71,9 +79,9 @@ python scripts/smoke_exe.py dist/CANFlow.exe
 
 CANFlow 源码公开，按 [PolyForm Noncommercial License 1.0.0](LICENSE.md) 授权，仅允许许可证规定的非商业用途。商业使用需要另行取得仓库所有者的许可。此许可证不是 OSI 开源许可证。
 
-## Rust 重写
+## GPUI 桌面版
 
-v3.1.4 仍是当前发布的产品。`rust/` 是后续 GPUI 桌面版的起步工作区，不替换本目录的 Python 应用，说明见 [rust/README.md](rust/README.md)。
+当前正式发布是 GPUI 桌面版 **3.2.0**。`rust/` 是该应用的 Cargo 工作区，说明见 [rust/README.md](rust/README.md)。
 
-Rust 桌面版的 Windows 预览包走单独的 workflow，工件和预发布标签 `canflow-rs-<提交>` 里是 `canflow-rs-windows-x86_64.zip`（`canflow-rs.exe`）。它不是本页的 `CANFlow.exe`，也不替换 [v3.1.4](https://github.com/lingPoint/CANFlow/releases/tag/v3.1.4)。
+Windows 包走单独的 workflow。工件、预发布标签 `canflow-rs-<提交>` 和正式标签 `v3.2.0` 发布的都是 `canflow-rs-windows-x86_64.zip`（`canflow-rs.exe`）。上一版 Python 产品发布仍是 [v3.1.4](https://github.com/lingPoint/CANFlow/releases/tag/v3.1.4)。
 

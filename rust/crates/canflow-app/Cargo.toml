@@ -1,9 +1,9 @@
 [package]
 name = "canflow-app"
-version = "0.1.0"
+version = "3.2.0"
 edition = "2021"
 publish = false
-description = "CANFlow GPUI Kit analysis window (first Rust milestone)"
+description = "CANFlow GPUI Kit analysis window"
 license-file = "../../../LICENSE.md"
 
 [[bin]]

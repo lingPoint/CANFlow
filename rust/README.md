@@ -1,8 +1,8 @@
-# CANFlow Rust 工作区
+# CANFlow GPUI 工作区
 
-English: this directory is the **start** of a GPUI desktop rewrite. It does not replace CANFlow 3.1.4. The Python application, Windows EXE workflow, version, and site stay as they are.
+English: this directory is the GPUI desktop app. The formal Windows release is `canflow-rs-windows-x86_64.zip` (`canflow-rs.exe`). A `v*` tag must match the `canflow-app` version. The previous Python product release remains [v3.1.4](https://github.com/lingPoint/CANFlow/releases/tag/v3.1.4).
 
-当前发布产品仍是 Python **3.1.4**（`main` 上的 tag `v3.1.4`）。这里只增加一个 Cargo 工作区，不移动、不改写 `canflow/`。
+当前正式发布是 GPUI 桌面版 **3.2.0**。版本写在 `crates/canflow-app/Cargo.toml`，Windows 版本资源由该版本生成。`v*` 标签必须等于这个版本。这里不移动、不改写 `canflow/`。上一版 Python 产品发布仍是 **3.1.4**（tag `v3.1.4`）。
 
 许可与仓库其余部分相同：[PolyForm Noncommercial 1.0.0](../LICENSE.md)。仅限非商业用途。
 
@@ -21,7 +21,7 @@ cargo run -p canflow-app
 
 分析窗口依赖 [GPUI Kit 1.1.0](https://crates.io/crates/gpui-kit)。它锁定官方 GPUI 0.3.0，并带上 `gpui-component` 与默认图标。应用只声明 `gpui-kit`，通过 `gpui_kit::*` 使用 GPUI。
 
-Windows 预览包不是上面的 `cargo run`，也不是仓库根目录的 Python `CANFlow.exe`。见 [Windows 预览包](#windows-预览包)。
+Windows 正式包不是上面的 `cargo run`，也不是仓库根目录的 Python `CANFlow.exe`。见 [Windows 包](#windows-包)。
 
 `cargo run -p canflow-app` 打开两个独立分析窗口。没有文件时窗口停在导入 BLF，不画合成轨迹。打开真实记录：
 
@@ -29,6 +29,7 @@ Windows 预览包不是上面的 `cargo run`，也不是仓库根目录的 Pytho
 cargo run -p canflow-app -- --blf 记录.blf --dbc 0:数据库.dbc
 cargo run -p canflow-app -- --project 工程.canflow.json --blf 记录.blf
 cargo run -p canflow-app -- --help
+cargo run -p canflow-app -- --version
 ```
 
 窗口里「配置 DBC」打开通道映射（指定 DBC、新增通道、删除映射、最近 DBC、报文匹配率），「添加信号」打开可搜索的勾选列表，信号组的替换、追加、保存、删除、导入和导出都在这个对话框里。指定文件时仍走系统选择器；没有图形界面时用上面的命令行。
@@ -83,9 +84,9 @@ cargo run -p canflow-app -- --help
 
 定义指纹可以用同一套 JSON 再比一次 SHA-256。`definition_payload` 就是那条 JSON。
 
-## Windows 预览包
+## Windows 包
 
-English: this is a separate Windows zip of the GPUI app, `canflow-rs.exe` inside `canflow-rs-windows-x86_64.zip`. It is not CANFlow 3.1.4 and it is not `CANFlow.exe`. The Python workflow [`.github/workflows/build-windows-exe.yml`](../.github/workflows/build-windows-exe.yml) is unchanged.
+English: this is the Windows zip of the GPUI app, `canflow-rs.exe` inside `canflow-rs-windows-x86_64.zip`. A matching `v*` tag publishes that zip as the latest release. The Python workflow [`.github/workflows/build-windows-exe.yml`](../.github/workflows/build-windows-exe.yml) no longer publishes a `v*` tag as the latest product release. The existing [v3.1.4](https://github.com/lingPoint/CANFlow/releases/tag/v3.1.4) Python release is unchanged.
 
 在 Windows 上打包（Linux 上不能编出这个 EXE；GPUI 的 release 构建要用 Windows SDK 里的 `fxc.exe` 把 HLSL 编进程序，并用 MSVC 链接）。需要：
 
@@ -98,19 +99,20 @@ English: this is a separate Windows zip of the GPUI app, `canflow-rs.exe` inside
 ./scripts/build_rust_windows.ps1
 ```
 
-产物是 `rust/dist/canflow-rs-windows-x86_64.zip`。里面是 `canflow-rs.exe`、`LICENSE.md`（PolyForm Noncommercial 1.0.0）和 `README.txt`。没有 BLF、DBC，也没有 Python 版的 `CANFlow.exe`。脚本用 `-C target-feature=+crt-static` 静态链接 C 运行库；如果链接结果仍依赖 VC++ 运行库 DLL，脚本会从本机的 VC 可再发行目录把那些 DLL 放进同一个目录。Direct3D 11 用系统自带的 DLL，不另外附带。
+产物是 `rust/dist/canflow-rs-windows-x86_64.zip`。里面是 `canflow-rs.exe`、`LICENSE.md`（PolyForm Noncommercial 1.0.0）和 `README.txt`。没有 BLF、DBC，也没有 Python 版的 `CANFlow.exe`。脚本核对可执行文件的版本资源是否等于 `canflow-app` 的版本，并运行 `--help` 与 `--version`。脚本用 `-C target-feature=+crt-static` 静态链接 C 运行库；如果链接结果仍依赖 VC++ 运行库 DLL，脚本会从本机的 VC 可再发行目录把那些 DLL 放进同一个目录。Direct3D 11 用系统自带的 DLL，不另外附带。
 
 若本机 SDK 版本不是 GPUI 写死的 `10.0.26100.0`，脚本会选用已安装 SDK 里最新的 x64 `fxc.exe`，并设置 `GPUI_FXC_PATH`。也可以自己先设置这个环境变量。
 
-本地 `cargo run -p canflow-app` 的程序名仍是 `canflow`。打进 zip 时改名为 `canflow-rs.exe`，避免和 Python 产品的 `CANFlow.exe` 弄混。Release 构建是 Windows GUI 子系统：双击不会弹出控制台；在已有控制台里运行 `canflow-rs.exe --help` 仍会打印用法。
+本地 `cargo run -p canflow-app` 的程序名仍是 `canflow`。打进 zip 时改名为 `canflow-rs.exe`，避免和 Python 版的 `CANFlow.exe` 弄混。Release 构建是 Windows GUI 子系统：双击不会弹出控制台；在已有控制台里运行 `canflow-rs.exe --help` 或 `--version` 仍会打印用法或版本。
 
-CI 是 [`.github/workflows/build-rust-windows.yml`](../.github/workflows/build-rust-windows.yml)，跑在 `windows-latest` 上，和 Python 的 `Build Windows EXE` 分开：
+CI 分成两条，都跑在 `windows-latest` 上，和 Python 的 `Build Windows EXE` 分开：
 
-- 改动 `rust/`、上述脚本或这个 workflow 的 pull request，以及推到 `main` 的同类提交，会编译并上传工件 `canflow-rs-windows-x86_64-<完整 SHA>`。Pull request 只上传工件，不创建 GitHub Release。
-- 推到 `main`，或在 Actions 里对手动运行 **Build Rust Windows package**（`workflow_dispatch`），还会发布预发布版本。标签是 `canflow-rs-<完整 SHA>`，标题是 `CANFlow Rust preview <短 SHA> (not 3.1.4)`，标记为 prerelease，并且 `--latest=false`，因此不会取代 [v3.1.4](https://github.com/lingPoint/CANFlow/releases/tag/v3.1.4)。
-- 不要为这个预览包打 `v*` 标签。`v*` 仍只留给 Python 正式版，且必须等于 `canflow/__init__.py` 里的 `__version__`。
+- 预览包是 [`.github/workflows/build-rust-windows.yml`](../.github/workflows/build-rust-windows.yml)。改动 `rust/`、上述脚本或这个 workflow 的 pull request，以及推到 `main` 的同类提交，会编译并上传工件 `canflow-rs-windows-x86_64-<完整 SHA>`。Pull request 只上传工件，不创建 GitHub Release。
+- 推到 `main`，或在 Actions 里手动运行 **Build Rust Windows package**（`workflow_dispatch`），还会发布预发布版本。标签是 `canflow-rs-<完整 SHA>`，标题是 `CANFlow GPUI preview <短 SHA>`，标记为 prerelease，并且 `--latest=false`。这些预发布可以随后用匹配的 `v*` 标签做成正式 GPUI 发布。
+- 正式发布是 [`.github/workflows/release-gpui-windows.yml`](../.github/workflows/release-gpui-windows.yml)。推送 `v*` 标签时，标签必须等于 `canflow-app` 的版本（当前 `v3.2.0`），然后把同一份 `canflow-rs-windows-x86_64.zip` 发布为 latest。发布说明是 `docs/releases/<版本>.md`。
+- Python 的 `Build Windows EXE` 只为分支提交发布 `build-<SHA>` 预发布，不再把 `v*` 标签发布为 latest。已有的 [v3.1.4](https://github.com/lingPoint/CANFlow/releases/tag/v3.1.4) 保持不动。
 
-手动触发：打开仓库的 Actions → **Build Rust Windows package** → Run workflow，选中要构建的分支。跑完后，该次运行的 Artifacts 里有 zip；除 pull request 事件外，同一提交还会出现在 Releases 的预发布列表中。
+手动触发预览：打开仓库的 Actions → **Build Rust Windows package** → Run workflow，选中要构建的分支。跑完后，该次运行的 Artifacts 里有 zip；除 pull request 事件外，同一提交还会出现在 Releases 的预发布列表中。
 
 ## 下一步
 
