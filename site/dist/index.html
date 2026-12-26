@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#101b2c">
-  <meta name="description" content="CANFlow v3.1.0 支持多个独立分析窗口、同一窗口多 BLF 串联回放，以及录制期间离线回看已保存的历史记录。">
-  <title>CANFlow v3.1.0 · 多窗口 BLF 离线分析</title>
+  <meta name="description" content="CANFlow 支持多个独立分析窗口、同一窗口多 BLF 串联回放，以及录制期间离线回看已保存的历史记录。">
+  <title>CANFlow · 多窗口 BLF 离线分析</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23101b2c'/%3E%3Cpath d='M10 32h11l7-15 10 30 7-15h9' fill='none' stroke='%2366e1d2' stroke-width='5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="styles.css?v=6">
 </head>
@@ -27,11 +27,11 @@
           <h1>多份记录，<em>独立对照。</em><br>多段数据，<em>连续回放。</em></h1>
           <p class="hero-lead">在多个独立分析窗口中查看不同记录，为每个窗口配置 DBC 和信号；同一窗口内按采集时间串联回放多段 BLF。录制工具继续采集时，也能离线回看已保存的历史文件。</p>
           <div class="hero-actions"><a class="button primary" href="#start">开始使用</a><a class="button text-button" href="#capabilities">查看解决方案</a></div>
-          <p class="hero-note">v3.1.0 功能介绍 · Windows 桌面应用<br>内容更新 · 2026-10-30</p>
+          <p class="hero-note">v3.2.0 · Windows 桌面应用<br>内容更新 · 2026-12-27</p>
         </div>
         <div class="hero-visual">
           <div class="visual-label"><span class="live-mark"></span> CANFlow 多窗口分析 <span>示例数据</span></div>
-          <img src="assets/workspace-310.png" width="1600" height="1024" alt="CANFlow v3.1.0 正式程序：两个独立分析窗口分别显示示例 BLF 的信号与波形" fetchpriority="high">
+          <img src="assets/workspace-310.png" width="1600" height="1024" alt="CANFlow：两个独立分析窗口分别显示示例 BLF 的信号与波形" fetchpriority="high">
           <div class="visual-caption"><span>01 / 03</span><span>独立窗口 · 原始时间轴 · 游标测量</span></div>
         </div>
       </div>
@@ -52,7 +52,7 @@
     <section class="section product-section" id="reuse">
       <div class="wrap product-grid">
         <div class="product-copy"><p class="kicker">信号选择复用 / 02</p><h2>项目可以换，<br>常用选择留得住。</h2><p>把经常一起分析的信号保存成组，下次切换项目时，先配置该项目的通道与 DBC，再应用已有信号组。匹配的信号直接复用，将精力集中在需要调整的差异上。</p><ul class="detail-list"><li><span>01</span> 项目保存通道与 DBC 映射及当前信号选择</li><li><span>02</span> 全局信号组支持替换、追加、导入与导出</li><li><span>03</span> 应用后提示缺失或定义冲突，便于核对差异</li></ul></div>
-        <figure class="product-shot"><img src="assets/dbc-310.png" width="760" height="520" loading="lazy" alt="CANFlow v3.1.0 当前分析窗口的 DBC 通道映射面板"><figcaption><span>配置视图</span><span>通道映射 / 文件 / 信号</span></figcaption></figure>
+        <figure class="product-shot"><img src="assets/dbc-310.png" width="760" height="520" loading="lazy" alt="CANFlow 当前分析窗口的 DBC 通道映射面板"><figcaption><span>配置视图</span><span>通道映射 / 文件 / 信号</span></figcaption></figure>
       </div>
     </section>
 
@@ -77,7 +77,7 @@
       </div>
     </section>
 
-    <section class="section final-section" id="start"><div class="wrap final-grid"><div><p class="kicker">开始使用 / 04</p><h2>在本机打开 CANFlow</h2><p>前往 GitHub Releases 查看可用 Windows 构建及版本说明，选择与所需功能对应的版本。Windows EXE 无需安装 Python；不包含 BLF 或 DBC，请选择本地文件。</p><div class="hero-actions"><a class="button primary" href="https://github.com/lingPoint/CANFlow/releases">查看 Windows 下载</a><a class="button text-button" href="https://github.com/lingPoint/CANFlow/releases" target="_blank" rel="noopener noreferrer">查看所有构建</a></div><p>也可通过源码运行：安装 Python 3.10+ 后，在项目目录执行：</p><div class="code-block"><code>python -m venv .venv<br>.venv\Scripts\python.exe -m pip install -r requirements.txt<br>.venv\Scripts\python.exe run.py</code></div><a class="button primary" href="https://github.com/lingPoint/CANFlow" target="_blank" rel="noopener noreferrer">前往 GitHub 获取源码</a><p class="license-note">源码公开，按 PolyForm Noncommercial License 1.0.0 授权，仅限许可证规定的非商业用途；商业使用需另获许可。此许可证不是 OSI 开源许可证。</p></div><figure class="small-shot"><img src="assets/signals-310.png" width="800" height="650" loading="lazy" alt="CANFlow v3.1.0 当前分析窗口的信号选择面板"><figcaption>信号选择与窗口波形 · 示例数据</figcaption></figure></div></section>
+    <section class="section final-section" id="start"><div class="wrap final-grid"><div><p class="kicker">开始使用 / 04</p><h2>在本机打开 CANFlow</h2><p>从 GitHub Releases 下载 <code>canflow-rs-windows-x86_64.zip</code>，解压后运行 <code>canflow-rs.exe</code>。压缩包不包含 BLF 或 DBC，请选择本地文件。</p><div class="hero-actions"><a class="button primary" href="https://github.com/lingPoint/CANFlow/releases/latest">下载 Windows 版本</a><a class="button text-button" href="https://github.com/lingPoint/CANFlow/releases" target="_blank" rel="noopener noreferrer">查看所有构建</a></div><p>也可以在命令行运行：</p><div class="code-block"><code>canflow-rs.exe --help<br>canflow-rs.exe --version<br>canflow-rs.exe --blf 记录.blf --dbc 0:数据库.dbc</code></div><a class="button primary" href="https://github.com/lingPoint/CANFlow" target="_blank" rel="noopener noreferrer">前往 GitHub 获取源码</a><p class="license-note">源码公开，按 PolyForm Noncommercial License 1.0.0 授权，仅限许可证规定的非商业用途；商业使用需另获许可。此许可证不是 OSI 开源许可证。</p></div><figure class="small-shot"><img src="assets/signals-310.png" width="800" height="650" loading="lazy" alt="CANFlow 当前分析窗口的信号选择面板"><figcaption>信号选择与窗口波形 · 示例数据</figcaption></figure></div></section>
   </main>
   <footer><div class="wrap footer-inner"><span>CAN<span>Flow</span></span><span>多窗口对照 · 多段串联 · 离线回看</span><a href="https://github.com/lingPoint/CANFlow" target="_blank" rel="noopener noreferrer">GitHub</a></div></footer>
 </body>
