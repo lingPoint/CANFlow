@@ -177,9 +177,13 @@ pub fn dbc_reference_for(
     project_path: &Path,
 ) -> Result<DbcReference> {
     let absolute = std::fs::canonicalize(dbc_path).unwrap_or_else(|_| dbc_path.to_path_buf());
-    let relative = project_path
-        .parent()
-        .and_then(|base| relative_path(&absolute, base));
+    let relative = project_path.parent().and_then(|base| {
+        // Canonicalize both sides. On Windows the DBC path is a `\\?\` long path
+        // while the project directory may still be a short temp path, so the
+        // shared prefix is empty and the relative path is dropped.
+        let base = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+        relative_path(&absolute, &base)
+    });
     Ok(DbcReference {
         channel,
         relative_path: relative.map(|path| path.to_string_lossy().replace('\\', "/")),
@@ -397,12 +401,14 @@ fn write_json(path: &Path, value: &Value) -> Result<()> {
 }
 
 fn relative_path(path: &Path, base: &Path) -> Option<PathBuf> {
+    let path = plain_path(path);
+    let base = plain_path(base);
     let path = path.components().collect::<Vec<_>>();
     let base = base.components().collect::<Vec<_>>();
     let shared = path
         .iter()
         .zip(base.iter())
-        .take_while(|(left, right)| left == right)
+        .take_while(|(left, right)| same_component(left, right))
         .count();
     if shared == 0 && cfg!(windows) {
         return None;
@@ -415,6 +421,26 @@ fn relative_path(path: &Path, base: &Path) -> Option<PathBuf> {
         relative.push(component);
     }
     Some(relative)
+}
+
+fn plain_path(path: &Path) -> PathBuf {
+    let text = path.as_os_str().to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+fn same_component(left: &std::path::Component<'_>, right: &std::path::Component<'_>) -> bool {
+    left == right
+        || (cfg!(windows)
+            && left
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy()))
 }
 
 #[cfg(test)]

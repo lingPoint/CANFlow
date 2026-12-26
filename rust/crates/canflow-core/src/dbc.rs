@@ -65,6 +65,21 @@ impl DatabaseSet {
         })
     }
 
+    /// Distinct message ids on one channel, as `(frame_id, extended)`.
+    pub fn defined_frames(&self, channel: u16) -> Vec<(u32, bool)> {
+        let Some(dbc) = self.channels.get(&channel) else {
+            return Vec::new();
+        };
+        let mut ids: Vec<(u32, bool)> = dbc
+            .messages
+            .iter()
+            .map(|message| split_id(message.id))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     pub fn available(&self) -> Vec<SignalKey> {
         let mut keys = Vec::new();
         for (channel, dbc) in &self.channels {
@@ -227,6 +242,16 @@ impl DatabaseSet {
     }
 }
 
+/// Python's `{matched / total:.1%}` plus the `（matched/total）` suffix.
+pub fn message_match_label(matched: usize, total: usize) -> String {
+    let ratio = if total == 0 {
+        0.0
+    } else {
+        matched as f64 / total as f64 * 100.0
+    };
+    format!("{ratio:.1}%（{matched}/{total}）")
+}
+
 /// Empty or missing fingerprints match any current definition.
 pub fn saved_fingerprint_accepts(saved: Option<&str>, current: &str) -> bool {
     match saved.map(str::trim).filter(|text| !text.is_empty()) {
@@ -367,6 +392,15 @@ VAL_ 256 EngineSpeed 0 "off" 1 "idle" 8000 "high";
 "#;
 
     const ENGINE_PAYLOAD: &str = r#"{"byte_order":"little_endian","choices":[[0,"off"],[1,"idle"],[8000,"high"]],"extended":false,"frame_id":256,"is_signed":false,"length":16,"maximum":8031.875,"minimum":0.0,"name":"EngineSpeed","offset":0.0,"scale":0.125,"start":0,"unit":"rpm"}"#;
+
+    #[test]
+    fn message_match_uses_distinct_ids() {
+        let db = DatabaseSet::parse_channel(0, ENGINE).unwrap();
+        assert_eq!(db.defined_frames(0), vec![(256, false)]);
+        assert_eq!(db.defined_frames(1), Vec::<(u32, bool)>::new());
+        assert_eq!(message_match_label(1, 2), "50.0%（1/2）");
+        assert_eq!(message_match_label(0, 1), "0.0%（0/1）");
+    }
 
     #[test]
     fn canonical_json_matches_python_dumps() {
