@@ -45,7 +45,7 @@ where
 
 pub fn help() -> String {
     "canflow [--blf 文件.blf ...] [--dbc 通道:文件.dbc] [--project 工程.canflow.json] [--group 信号组.canflow-signals.json]\n\
-     未给文件时窗口使用合成演示数据。多个 BLF 按首帧时间串联，时间重叠会被拒绝。"
+     未给文件时窗口停在导入 BLF。多个 BLF 按首帧时间串联，时间重叠会被拒绝。"
         .into()
 }
 

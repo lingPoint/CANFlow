@@ -23,7 +23,7 @@ cargo run -p canflow-app
 
 Windows 预览包不是上面的 `cargo run`，也不是仓库根目录的 Python `CANFlow.exe`。见 [Windows 预览包](#windows-预览包)。
 
-`cargo run -p canflow-app` 打开两个独立分析窗口。没有文件时使用合成轨迹。打开真实记录：
+`cargo run -p canflow-app` 打开两个独立分析窗口。没有文件时窗口停在导入 BLF，不画合成轨迹。打开真实记录：
 
 ```bash
 cargo run -p canflow-app -- --blf 记录.blf --dbc 0:数据库.dbc

@@ -7,8 +7,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use canflow_core::blf::{read_frames, RecordedFrame};
-use canflow_core::demo::{history_capture, DemoCapture};
-use canflow_core::replay::{Playback, Transport};
+use canflow_core::replay::{Playback, ReplayPlan, Transport};
 use canflow_core::timeutil::format_playhead;
 use canflow_core::waveform::{self, Gap, Sample, StoredBand, TimeRange};
 use gpui_kit::component::checkbox::Checkbox;
@@ -35,7 +34,7 @@ use gpui_kit::{
 use crate::capture::{Band, CaptureSession};
 use crate::chrome;
 use crate::launch::Launch;
-use crate::tracks::{self, series_color, AXIS_WIDTH};
+use crate::tracks::{self, series_color, AXIS_WIDTH, RIGHT_GUTTER};
 
 struct Shell {
     count: usize,
@@ -187,7 +186,6 @@ fn open_window_handles(cx: &App) -> Vec<AnyWindowHandle> {
 
 pub(crate) struct AnalysisWindow {
     focus: FocusHandle,
-    demo: DemoCapture,
     pub(crate) session: CaptureSession,
     pub(crate) dialogs: crate::editors::Dialogs,
     playback: Playback,
@@ -223,20 +221,15 @@ impl AnalysisWindow {
             bump_shell(cx, -1);
             refresh_closed_window_status(cx);
         });
-        let demo = history_capture();
-        let plan = canflow_core::replay::plan_replays(vec![canflow_core::replay::CaptureFile {
-            path: "demo://history".into(),
-            first: demo.domain.start,
-            last: demo.domain.end,
-            frames: demo.signals[0].samples.len() as u64,
-            channels: vec![0],
-            max_payloads: Vec::new(),
-        }])
-        .expect("demo capture is a single finite file");
-        let mut playback = Playback::new(plan);
-        playback.seek(demo.initial_playhead);
-        let initial_view = demo.initial_view;
-        let domain = demo.domain;
+        let playback = Playback::new(ReplayPlan {
+            files: Vec::new(),
+            gaps: Vec::new(),
+        });
+        let initial_view = TimeRange {
+            start: 0.0,
+            end: 1.0,
+        };
+        let domain = initial_view;
         let slider = cx.new(|_| {
             let nav = waveform::navigator_window(domain, initial_view);
             SliderState::new()
@@ -258,7 +251,6 @@ impl AnalysisWindow {
         let mut view = AnalysisWindow {
             focus: cx.focus_handle(),
             view: initial_view,
-            demo,
             session: CaptureSession::new(),
             dialogs: crate::editors::Dialogs::new(window, cx),
             playback,
@@ -343,7 +335,10 @@ impl AnalysisWindow {
     }
 
     fn domain(&self) -> TimeRange {
-        self.session.domain().unwrap_or(self.demo.domain)
+        self.session.domain().unwrap_or(TimeRange {
+            start: 0.0,
+            end: 1.0,
+        })
     }
 
     fn using_capture(&self) -> bool {
@@ -358,42 +353,26 @@ impl AnalysisWindow {
     }
 
     fn focused_samples(&self) -> &[Sample] {
-        if self.using_capture() {
-            self.session
-                .series
-                .get(self.focused)
-                .map(|series| series.samples.as_slice())
-                .unwrap_or(&[])
-        } else {
-            self.demo
-                .signals
-                .get(self.focused)
-                .map(|signal| signal.samples.as_slice())
-                .unwrap_or(&[])
-        }
+        self.session
+            .series
+            .get(self.focused)
+            .map(|series| series.samples.as_slice())
+            .unwrap_or(&[])
     }
 
     fn focused_unit(&self) -> &str {
-        if self.using_capture() {
-            self.session
-                .series
-                .get(self.focused)
-                .map(|series| series.unit.as_str())
-                .unwrap_or("")
-        } else {
-            self.demo
-                .signals
-                .get(self.focused)
-                .map(|signal| signal.unit)
-                .unwrap_or("")
-        }
+        self.session
+            .series
+            .get(self.focused)
+            .map(|series| series.unit.as_str())
+            .unwrap_or("")
     }
 
     fn focused_gaps(&self) -> Vec<Gap> {
         if self.using_capture() {
             self.session.gaps()
         } else {
-            self.demo.gaps.clone()
+            Vec::new()
         }
     }
 
@@ -520,9 +499,37 @@ impl AnalysisWindow {
         }
     }
 
+    fn min_view_span(&self) -> f64 {
+        let span = self.domain().span();
+        if span <= 0.0 {
+            0.0
+        } else {
+            (span / 40.0).clamp(0.05, 30.0).min(span)
+        }
+    }
+
     fn zoom(&mut self, factor: f64) {
-        self.view = waveform::zoom_range(self.domain(), self.view, self.playhead(), factor, 30.0);
+        self.view = waveform::zoom_range(
+            self.domain(),
+            self.view,
+            self.playhead(),
+            factor,
+            self.min_view_span(),
+        );
         self.describe_playhead();
+    }
+
+    fn apply_wheel(&mut self, event: &ScrollEvent) -> bool {
+        let delta = match event.delta {
+            gpui_kit::ScrollDelta::Pixels(pixels) => pixels.y / px(1.0),
+            gpui_kit::ScrollDelta::Lines(lines) => lines.y * 16.0,
+        };
+        if delta.abs() < 0.1 || !self.using_capture() {
+            return false;
+        }
+        let factor = if delta > 0.0 { 0.9 } else { 1.1 };
+        self.zoom(factor);
+        true
     }
 
     fn apply_slider(&mut self, start: f32, end: f32) {
@@ -535,10 +542,11 @@ impl AnalysisWindow {
         if end_t < start_t {
             std::mem::swap(&mut start_t, &mut end_t);
         }
-        if end_t - start_t < 30.0 {
+        let min_span = self.min_view_span();
+        if end_t - start_t < min_span {
             let mid = (start_t + end_t) * 0.5;
-            start_t = mid - 15.0;
-            end_t = mid + 15.0;
+            start_t = mid - min_span * 0.5;
+            end_t = mid + min_span * 0.5;
         }
         start_t = start_t.clamp(domain.start, domain.end);
         end_t = end_t.clamp(domain.start, domain.end);
@@ -567,26 +575,18 @@ impl AnalysisWindow {
     }
 
     fn signal_key(&self, index: usize) -> String {
-        if self.using_capture() {
-            self.session
-                .series
-                .get(index)
-                .map(|series| series.key.storage_key())
-                .unwrap_or_else(|| format!("capture-{index}"))
-        } else {
-            self.demo
-                .signals
-                .get(index)
-                .map(|signal| signal.name.to_string())
-                .unwrap_or_else(|| format!("demo-{index}"))
-        }
+        self.session
+            .series
+            .get(index)
+            .map(|series| series.key.storage_key())
+            .unwrap_or_else(|| format!("capture-{index}"))
     }
 
     fn signal_count(&self) -> usize {
         if self.using_capture() {
             self.session.series.len()
         } else {
-            self.demo.signals.len()
+            0
         }
     }
 
@@ -617,63 +617,35 @@ impl AnalysisWindow {
     }
 
     fn signal_samples(&self, index: usize) -> &[Sample] {
-        if self.using_capture() {
-            self.session
-                .series
-                .get(index)
-                .map(|series| series.samples.as_slice())
-                .unwrap_or(&[])
-        } else {
-            self.demo
-                .signals
-                .get(index)
-                .map(|signal| signal.samples.as_slice())
-                .unwrap_or(&[])
-        }
+        self.session
+            .series
+            .get(index)
+            .map(|series| series.samples.as_slice())
+            .unwrap_or(&[])
     }
 
     fn signal_unit(&self, index: usize) -> String {
-        if self.using_capture() {
-            self.session
-                .series
-                .get(index)
-                .map(|series| series.unit.clone())
-                .unwrap_or_default()
-        } else {
-            self.demo
-                .signals
-                .get(index)
-                .map(|signal| signal.unit.to_string())
-                .unwrap_or_default()
-        }
+        self.session
+            .series
+            .get(index)
+            .map(|series| series.unit.clone())
+            .unwrap_or_default()
     }
 
     fn signal_name(&self, index: usize) -> String {
-        if self.using_capture() {
-            self.session
-                .series
-                .get(index)
-                .map(|series| series.key.name.clone())
-                .unwrap_or_default()
-        } else {
-            self.demo
-                .signals
-                .get(index)
-                .map(|signal| signal.name.to_string())
-                .unwrap_or_default()
-        }
+        self.session
+            .series
+            .get(index)
+            .map(|series| series.key.name.clone())
+            .unwrap_or_default()
     }
 
     fn signal_meta(&self, index: usize) -> String {
-        if self.using_capture() {
-            self.session
-                .series
-                .get(index)
-                .map(|series| format!("CH{} · 0x{:X}", series.key.channel, series.key.frame_id))
-                .unwrap_or_default()
-        } else {
-            "演示".into()
-        }
+        self.session
+            .series
+            .get(index)
+            .map(|series| format!("CH{} · 0x{:X}", series.key.channel, series.key.frame_id))
+            .unwrap_or_default()
     }
 
     fn visible_indices(&self) -> Vec<usize> {
@@ -691,14 +663,18 @@ impl AnalysisWindow {
 
     fn plot_area(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
         let axis = px(AXIS_WIDTH);
+        let gutter = px(RIGHT_GUTTER);
         Bounds {
             origin: gpui_kit::point(bounds.origin.x + axis, bounds.origin.y),
-            size: gpui_kit::size((bounds.size.width - axis).max(px(1.0)), bounds.size.height),
+            size: gpui_kit::size(
+                (bounds.size.width - axis - gutter).max(px(1.0)),
+                bounds.size.height,
+            ),
         }
     }
 
     fn plot_width_px(bounds: Bounds<Pixels>) -> f32 {
-        ((bounds.size.width / px(1.0)) - AXIS_WIDTH).max(1.0)
+        ((bounds.size.width / px(1.0)) - AXIS_WIDTH - RIGHT_GUTTER).max(1.0)
     }
 
     fn x_fraction(bounds: Bounds<Pixels>, position: Point<Pixels>) -> Option<f32> {
@@ -817,7 +793,7 @@ impl AnalysisWindow {
         } else if self.using_capture() {
             format!("{} 个 BLF", self.session.blf.len())
         } else {
-            "演示轨迹".into()
+            "未导入".into()
         }
     }
 
@@ -931,7 +907,28 @@ impl Render for AnalysisWindow {
         let reading = waveform::value_at(self.focused_samples(), &self.focused_gaps(), playhead);
         let tracks = self.track_stack(cx);
         let overview = self.overview_bar(cx);
-        let body = if self.using_capture() && self.signal_count() == 0 {
+        let body = if !self.using_capture() {
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.0))
+                .p(px(20.0))
+                .text_color(cx.theme().muted_foreground)
+                .child("导入 BLF 后，再为通道指定 DBC，然后添加信号。")
+                .child(
+                    Button::new("empty-import-blf")
+                        .primary()
+                        .label("导入 BLF")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pick_blf();
+                            cx.notify();
+                        })),
+                )
+                .into_any_element()
+        } else if self.signal_count() == 0 {
             let configured = !self.session.dbc_files.is_empty();
             let prompt = if configured {
                 "添加信号后显示轨道。"
@@ -981,7 +978,6 @@ impl Render for AnalysisWindow {
                         .child(
                             div()
                                 .size_full()
-                                .overflow_hidden()
                                 .flex()
                                 .flex_col()
                                 .child(tracks)
@@ -1534,16 +1530,10 @@ impl AnalysisWindow {
                 }),
             )
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
-                let delta = match event.delta {
-                    gpui_kit::ScrollDelta::Pixels(pixels) => pixels.y / px(1.0),
-                    gpui_kit::ScrollDelta::Lines(lines) => lines.y * 16.0,
-                };
-                if delta.abs() < 0.1 {
-                    return;
+                if this.apply_wheel(event) {
+                    cx.stop_propagation();
+                    cx.notify();
                 }
-                let factor = if delta > 0.0 { 0.9 } else { 1.1 };
-                this.zoom(factor);
-                cx.notify();
             }))
             .child(
                 canvas(

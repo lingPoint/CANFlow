@@ -19,6 +19,8 @@ use gpui_kit::{
 /// Width of the y-axis label column. Plot pieces stay aligned because every
 /// LineChart in the row uses the same inset: none.
 pub const AXIS_WIDTH: f32 = 104.0;
+/// Room kept past the last time tick so its label stays inside the plot.
+pub const RIGHT_GUTTER: f32 = 56.0;
 
 #[derive(Clone)]
 pub struct PlotPoint {
@@ -149,9 +151,9 @@ pub fn track_row(
     muted: Hsla,
 ) -> gpui_kit::Div {
     let plot_width = if show_y_axis {
-        (width_px - AXIS_WIDTH).max(32.0)
+        (width_px - AXIS_WIDTH - RIGHT_GUTTER).max(32.0)
     } else {
-        width_px.max(32.0)
+        (width_px - RIGHT_GUTTER).max(32.0)
     };
     let slots = chart_slots(plot_width);
     let spans = chart_spans_with_bands(samples, gaps, view, slots, show_band, bands);
@@ -280,6 +282,7 @@ pub fn track_row(
         ));
     }
     row.child(plots)
+        .child(div().w(px(RIGHT_GUTTER)).h_full())
 }
 
 pub fn cursor_overlay(
@@ -320,7 +323,7 @@ fn paint_cursor(
         return;
     }
     let plot_left = bounds.origin.x + px(AXIS_WIDTH);
-    let plot_width = (bounds.size.width - px(AXIS_WIDTH)).max(px(1.0));
+    let plot_width = (bounds.size.width - px(AXIS_WIDTH) - px(RIGHT_GUTTER)).max(px(1.0));
     let mut marks = Vec::new();
     for mark in measures.into_iter().flatten() {
         marks.push((mark, measure_color));
