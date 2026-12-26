@@ -2,30 +2,36 @@
 //! and are driven by the same shortcuts the product will keep.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::Instant;
 
 use canflow_core::demo::{history_capture, DemoCapture};
 use canflow_core::replay::{Playback, Transport};
-use canflow_core::timeutil::{format_axis, format_playhead};
-use canflow_core::waveform::{self, even_ticks, Gap, Sample, TimeRange};
+use canflow_core::timeutil::format_playhead;
+use canflow_core::waveform::{self, Gap, Sample, TimeRange};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
-    Selectable as _, Sizable as _, Theme, ThemeMode,
+    ActiveTheme as _, Selectable as _, Sizable as _, Theme, ThemeMode,
 };
 use gpui_kit::{
-    canvas, div, prelude::*, px, rgb, size, AnyWindowHandle, App, Bounds, Context, FocusHandle,
-    Global, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, ScrollEvent, SharedString,
-    Styled, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
+    canvas, div, prelude::*, px, rgb, size, AnyWindowHandle, App, Bounds, Context, Entity,
+    FocusHandle, Global, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    ScrollEvent, SharedString, Styled, Subscription, TitlebarOptions, WeakEntity, Window,
+    WindowBounds, WindowOptions,
 };
 
 use crate::capture::CaptureSession;
 use crate::launch::Launch;
-use crate::paint::{self, series_color, DrawnBand};
+use crate::tracks::{self, series_color};
 
 struct Shell {
     count: usize,
+    next_window: usize,
     views: Vec<WeakEntity<AnalysisWindow>>,
 }
 
@@ -39,6 +45,7 @@ pub fn run(launch: Launch) {
             Theme::change(ThemeMode::Dark, None, cx);
             cx.set_global(Shell {
                 count: 0,
+                next_window: 0,
                 views: Vec::new(),
             });
             open_analysis(cx, launch);
@@ -84,6 +91,7 @@ fn bump_shell(cx: &mut App, delta: isize) {
     if cx.try_global::<Shell>().is_none() {
         cx.set_global(Shell {
             count: 0,
+            next_window: 0,
             views: Vec::new(),
         });
     }
@@ -95,10 +103,25 @@ fn bump_shell(cx: &mut App, delta: isize) {
     }
 }
 
+fn next_window_id(cx: &mut App) -> usize {
+    if cx.try_global::<Shell>().is_none() {
+        cx.set_global(Shell {
+            count: 0,
+            next_window: 0,
+            views: Vec::new(),
+        });
+    }
+    let shell = cx.global_mut::<Shell>();
+    let id = shell.next_window;
+    shell.next_window += 1;
+    id
+}
+
 fn remember_window(cx: &mut App, view: WeakEntity<AnalysisWindow>) {
     if cx.try_global::<Shell>().is_none() {
         cx.set_global(Shell {
             count: 0,
+            next_window: 0,
             views: Vec::new(),
         });
     }
@@ -141,10 +164,7 @@ fn shell_count(cx: &App) -> usize {
 fn live_windows(cx: &App) -> usize {
     // Kit opens windows asynchronously, so the platform stack can lag behind
     // the analysis windows this process has already asked to open.
-    let stacked = cx
-        .window_stack()
-        .map(|stack| stack.len())
-        .unwrap_or(0);
+    let stacked = cx.window_stack().map(|stack| stack.len()).unwrap_or(0);
     stacked.max(cx.windows().len()).max(shell_count(cx))
 }
 
@@ -168,6 +188,7 @@ pub(crate) struct AnalysisWindow {
     pub(crate) dialogs: crate::editors::Dialogs,
     playback: Playback,
     focused: usize,
+    hidden: BTreeSet<String>,
     view: TimeRange,
     show_band: bool,
     measure_armed: bool,
@@ -175,9 +196,14 @@ pub(crate) struct AnalysisWindow {
     status: String,
     focused_once: bool,
     last_tick: Instant,
+    window_id: usize,
     plot_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    nav_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    dragging_nav: bool,
+    dragging_plot: bool,
+    drag_origin_x: f32,
+    drag_origin_view: TimeRange,
+    drag_moved: bool,
+    slider: Entity<SliderState>,
+    _slider: Subscription,
     _release: gpui_kit::Subscription,
 }
 
@@ -200,23 +226,49 @@ impl AnalysisWindow {
         .expect("demo capture is a single finite file");
         let mut playback = Playback::new(plan);
         playback.seek(demo.initial_playhead);
+        let initial_view = demo.initial_view;
+        let domain = demo.domain;
+        let slider = cx.new(|_| {
+            let nav = waveform::navigator_window(domain, initial_view);
+            SliderState::new()
+                .min(0.0)
+                .max(1000.0)
+                .step(1.0)
+                .default_value((
+                    (nav.left * 1000.0) as f32,
+                    ((nav.left + nav.width) * 1000.0) as f32,
+                ))
+        });
+        let slider_sub = cx.subscribe(&slider, |this, _, event: &SliderEvent, cx| {
+            let value = match event {
+                SliderEvent::Change(value) | SliderEvent::Release(value) => *value,
+            };
+            this.apply_slider(value.start(), value.end());
+            cx.notify();
+        });
         let mut view = AnalysisWindow {
             focus: cx.focus_handle(),
-            view: demo.initial_view,
+            view: initial_view,
             demo,
             session: CaptureSession::new(),
             dialogs: crate::editors::Dialogs::load(),
             playback,
             focused: 0,
+            hidden: BTreeSet::new(),
             show_band: true,
             measure_armed: false,
             measures: [None, None],
             status: "离线回放。可从命令行打开：canflow --blf 记录.blf --dbc 0:数据库.dbc".into(),
             focused_once: false,
             last_tick: Instant::now(),
+            window_id: next_window_id(cx),
             plot_bounds: Rc::new(Cell::new(None)),
-            nav_bounds: Rc::new(Cell::new(None)),
-            dragging_nav: false,
+            dragging_plot: false,
+            drag_origin_x: 0.0,
+            drag_origin_view: initial_view,
+            drag_moved: false,
+            slider,
+            _slider: slider_sub,
             _release: release,
         };
         view.apply_launch(launch);
@@ -460,13 +512,154 @@ impl AnalysisWindow {
         self.describe_playhead();
     }
 
-    fn pan_navigator(&mut self, fraction: f32) {
+    fn apply_slider(&mut self, start: f32, end: f32) {
         let domain = self.domain();
-        let nav = waveform::navigator_window(domain, self.view);
-        let start = (f64::from(fraction) - f64::from(nav.width) * 0.5)
-            .clamp(0.0, 1.0 - f64::from(nav.width));
-        let new_start = domain.start + start * domain.span();
-        self.view = waveform::pan_range(domain, self.view, new_start - self.view.start);
+        if domain.span() <= 0.0 {
+            return;
+        }
+        let mut start_t = domain.start + f64::from(start) / 1000.0 * domain.span();
+        let mut end_t = domain.start + f64::from(end) / 1000.0 * domain.span();
+        if end_t < start_t {
+            std::mem::swap(&mut start_t, &mut end_t);
+        }
+        if end_t - start_t < 30.0 {
+            let mid = (start_t + end_t) * 0.5;
+            start_t = mid - 15.0;
+            end_t = mid + 15.0;
+        }
+        start_t = start_t.clamp(domain.start, domain.end);
+        end_t = end_t.clamp(domain.start, domain.end);
+        if end_t <= start_t {
+            self.view = domain;
+        } else {
+            self.view = TimeRange {
+                start: start_t,
+                end: end_t,
+            };
+        }
+        self.describe_playhead();
+    }
+
+    fn sync_slider(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let nav = waveform::navigator_window(self.domain(), self.view);
+        let start = (nav.left * 1000.0) as f32;
+        let end = ((nav.left + nav.width) * 1000.0) as f32;
+        let current = self.slider.read(cx).value();
+        if (current.start() - start).abs() < 0.5 && (current.end() - end).abs() < 0.5 {
+            return;
+        }
+        self.slider.update(cx, |state, cx| {
+            state.set_value((start, end), window, cx);
+        });
+    }
+
+    fn signal_key(&self, index: usize) -> String {
+        if self.using_capture() {
+            self.session
+                .series
+                .get(index)
+                .map(|series| series.key.storage_key())
+                .unwrap_or_else(|| format!("capture-{index}"))
+        } else {
+            self.demo
+                .signals
+                .get(index)
+                .map(|signal| signal.name.to_string())
+                .unwrap_or_else(|| format!("demo-{index}"))
+        }
+    }
+
+    fn signal_count(&self) -> usize {
+        if self.using_capture() {
+            self.session.series.len()
+        } else {
+            self.demo.signals.len()
+        }
+    }
+
+    fn signal_visible(&self, index: usize) -> bool {
+        !self.hidden.contains(&self.signal_key(index))
+    }
+
+    fn signal_samples(&self, index: usize) -> &[Sample] {
+        if self.using_capture() {
+            self.session
+                .series
+                .get(index)
+                .map(|series| series.samples.as_slice())
+                .unwrap_or(&[])
+        } else {
+            self.demo
+                .signals
+                .get(index)
+                .map(|signal| signal.samples.as_slice())
+                .unwrap_or(&[])
+        }
+    }
+
+    fn signal_unit(&self, index: usize) -> String {
+        if self.using_capture() {
+            self.session
+                .series
+                .get(index)
+                .map(|series| series.unit.clone())
+                .unwrap_or_default()
+        } else {
+            self.demo
+                .signals
+                .get(index)
+                .map(|signal| signal.unit.to_string())
+                .unwrap_or_default()
+        }
+    }
+
+    fn signal_name(&self, index: usize) -> String {
+        if self.using_capture() {
+            self.session
+                .series
+                .get(index)
+                .map(|series| series.key.name.clone())
+                .unwrap_or_default()
+        } else {
+            self.demo
+                .signals
+                .get(index)
+                .map(|signal| signal.name.to_string())
+                .unwrap_or_default()
+        }
+    }
+
+    fn signal_meta(&self, index: usize) -> String {
+        if self.using_capture() {
+            self.session
+                .series
+                .get(index)
+                .map(|series| format!("CH{} · 0x{:X}", series.key.channel, series.key.frame_id))
+                .unwrap_or_default()
+        } else {
+            "演示".into()
+        }
+    }
+
+    fn visible_indices(&self) -> Vec<usize> {
+        (0..self.signal_count())
+            .filter(|index| self.signal_visible(*index))
+            .collect()
+    }
+
+    fn plot_width(&self) -> f32 {
+        self.plot_bounds
+            .get()
+            .map(|bounds| bounds.size.width / px(1.0))
+            .unwrap_or(640.0)
+    }
+
+    fn x_fraction(bounds: Bounds<Pixels>, position: Point<Pixels>) -> Option<f32> {
+        if bounds.size.width <= px(0.0) {
+            return None;
+        }
+        let fraction = (position.x - bounds.origin.x) / bounds.size.width;
+        Some(fraction.clamp(0.0, 1.0))
     }
 
     fn cycle_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -583,50 +776,11 @@ impl Render for AnalysisWindow {
             window.request_animation_frame();
         }
 
-        let focused = self.focused;
-        let (samples, gaps, bands, overview, color_index) = if self.using_capture() {
-            let series = self.session.series.get(focused);
-            (
-                series.map(|item| item.samples.clone()).unwrap_or_default(),
-                self.session.gaps(),
-                series
-                    .map(|item| {
-                        item.bands
-                            .iter()
-                            .map(|band| DrawnBand {
-                                t0: band.t0,
-                                t1: band.t1,
-                                low: band.low,
-                                high: band.high,
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default(),
-                if self.session.overview.is_empty() {
-                    series.map(|item| item.samples.clone()).unwrap_or_default()
-                } else {
-                    self.session.overview.clone()
-                },
-                focused,
-            )
-        } else {
-            let signal = &self.demo.signals[focused.min(self.demo.signals.len() - 1)];
-            (
-                signal.samples.clone(),
-                self.demo.gaps.clone(),
-                Vec::new(),
-                signal.samples.clone(),
-                signal.color_index,
-            )
-        };
-        let view = self.view;
+        self.sync_slider(window, cx);
         let playhead = self.playhead();
-        let show_band = self.show_band;
-        let measures = self.measures;
-        let color = series_color(color_index);
-        let plot_slot = self.plot_bounds.clone();
-        let ticks = even_ticks(view, 5);
-        let reading = waveform::value_at(&samples, &gaps, playhead);
+        let reading = waveform::value_at(self.focused_samples(), &self.focused_gaps(), playhead);
+        let tracks = self.track_stack(cx);
+        let overview = self.overview_bar(cx);
 
         div()
             .id("analysis")
@@ -644,65 +798,25 @@ impl Render for AnalysisWindow {
                 }),
             )
             .child(self.toolbar(cx))
-            .child(self.chips(playhead, cx))
             .child(
-                div()
-                    .flex_1()
-                    .mx(px(16.0))
-                    .rounded_lg()
-                    .bg(rgb(0x1b1d21))
-                    .border_1()
-                    .border_color(rgb(0x2c3138))
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .flex_1()
-                            .relative()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                                    if let Some(bounds) = this.plot_bounds.get() {
-                                        if let Some(fraction) =
-                                            paint::x_fraction(bounds, event.position)
-                                        {
-                                            this.seek_fraction(fraction);
-                                            cx.notify();
-                                        }
-                                    }
-                                }),
-                            )
-                            .on_scroll(cx.listener(
-                                |this, event: &ScrollEvent, _, cx| {
-                                    let delta = match event.delta {
-                                        gpui_kit::ScrollDelta::Pixels(pixels) => pixels.y / px(1.0),
-                                        gpui_kit::ScrollDelta::Lines(lines) => lines.y * 16.0,
-                                    };
-                                    if delta.abs() < 0.1 {
-                                        return;
-                                    }
-                                    let factor = if delta > 0.0 { 0.9 } else { 1.1 };
-                                    this.zoom(factor);
-                                    cx.notify();
-                                },
-                            ))
-                            .child(
-                                canvas(
-                                    move |bounds, _, _| {
-                                        plot_slot.set(Some(bounds));
-                                    },
-                                    move |bounds, _, window, _| {
-                                        paint::paint_series(
-                                            bounds, window, &samples, &gaps, view, playhead,
-                                            show_band, measures, &bands, color,
-                                        );
-                                    },
-                                )
-                                .size_full(),
-                            ),
-                    )
-                    .child(self.tick_row(&ticks))
-                    .child(self.navigator(overview, color_index, cx)),
+                div().flex_1().child(
+                    h_resizable(("analysis-split", self.window_id))
+                        .child(
+                            resizable_panel()
+                                .size(px(260.0))
+                                .size_range(px(180.0)..px(420.0))
+                                .child(self.signal_list(playhead, cx)),
+                        )
+                        .child(
+                            div()
+                                .size_full()
+                                .flex()
+                                .flex_col()
+                                .child(tracks)
+                                .child(overview)
+                                .into_any_element(),
+                        ),
+                ),
             )
             .child(self.status_bar(reading))
             .child(crate::editors::layer(self, cx))
@@ -749,18 +863,36 @@ impl AnalysisWindow {
                                 this.dialogs.open_mapping(&this.session);
                                 cx.notify();
                             }))
-                            .child(button("add-signal", "添加信号", false, cx, |this, cx| {
-                                this.dialogs.open_signals();
-                                cx.notify();
-                            }))
-                            .child(button("open-project", "打开项目", false, cx, |this, cx| {
-                                this.pick_project();
-                                cx.notify();
-                            }))
-                            .child(button("save-project", "保存项目", false, cx, |this, cx| {
-                                this.save_project_as();
-                                cx.notify();
-                            })),
+                            .child(button(
+                                "add-signal",
+                                "添加信号",
+                                false,
+                                cx,
+                                |this, cx| {
+                                    this.dialogs.open_signals();
+                                    cx.notify();
+                                },
+                            ))
+                            .child(button(
+                                "open-project",
+                                "打开项目",
+                                false,
+                                cx,
+                                |this, cx| {
+                                    this.pick_project();
+                                    cx.notify();
+                                },
+                            ))
+                            .child(button(
+                                "save-project",
+                                "保存项目",
+                                false,
+                                cx,
+                                |this, cx| {
+                                    this.save_project_as();
+                                    cx.notify();
+                                },
+                            )),
                     ),
             )
             .child(
@@ -831,63 +963,47 @@ impl AnalysisWindow {
             )
     }
 
-    fn chips(&self, playhead: f64, cx: &mut Context<Self>) -> impl IntoElement {
+    fn signal_list(&self, playhead: f64, cx: &mut Context<Self>) -> impl IntoElement {
         let gaps = self.focused_gaps();
-        let mut row = div()
-            .px(px(16.0))
-            .pb(px(8.0))
+        let theme = cx.theme();
+        let mut list = div()
+            .id(("signal-list", self.window_id))
+            .size_full()
+            .bg(theme.sidebar)
+            .text_color(theme.sidebar_foreground)
+            .overflow_y_scroll()
             .flex()
-            .gap(px(8.0))
-            .flex_wrap();
-        let entries: Vec<(usize, String, String, Vec<Sample>)> = if self.using_capture() {
-            self.session
-                .series
-                .iter()
-                .enumerate()
-                .map(|(index, series)| {
-                    (
-                        index,
-                        series.key.name.clone(),
-                        series.unit.clone(),
-                        series.samples.clone(),
-                    )
-                })
-                .collect()
-        } else {
-            self.demo
-                .signals
-                .iter()
-                .enumerate()
-                .map(|(index, signal)| {
-                    (
-                        index,
-                        signal.name.to_string(),
-                        signal.unit.to_string(),
-                        signal.samples.clone(),
-                    )
-                })
-                .collect()
-        };
-        for (index, name, unit, samples) in entries {
-            let value = waveform::value_at(&samples, &gaps, playhead);
+            .flex_col()
+            .p(px(8.0))
+            .gap(px(4.0));
+        for index in 0..self.signal_count() {
+            let samples = self.signal_samples(index);
+            let unit = self.signal_unit(index);
+            let name = self.signal_name(index);
+            let meta = self.signal_meta(index);
+            let key = self.signal_key(index);
+            let visible = self.signal_visible(index);
+            let value = waveform::value_at(samples, &gaps, playhead);
             let text = match value {
                 Some(value) => format!("{value:.1} {unit}"),
                 None => "空档".into(),
             };
+            let color = series_color(index, cx);
             let active = index == self.focused;
-            let color = series_color(index);
-            row = row.child(
+            list = list.child(
                 div()
-                    .id(("chip", index))
+                    .id(("signal-row", index))
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .px(px(10.0))
+                    .px(px(8.0))
                     .py(px(6.0))
-                    .rounded_md()
-                    .bg(if active { rgb(0x262a30) } else { rgb(0x1b1d21) })
-                    .border_1()
-                    .border_color(if active { rgb(0x3c434c) } else { rgb(0x2a2e34) })
+                    .rounded(px(6.0))
+                    .bg(if active {
+                        theme.sidebar_accent
+                    } else {
+                        theme.sidebar
+                    })
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -897,9 +1013,32 @@ impl AnalysisWindow {
                             cx.notify();
                         }),
                     )
+                    .child(
+                        Checkbox::new(format!("signal-visible-{}-{}", self.window_id, index))
+                            .checked(visible)
+                            .accessibility_label(format!("显示 {name}"))
+                            .on_change(cx.listener({
+                                let key = key.clone();
+                                move |this, checked, _, cx| {
+                                    if *checked {
+                                        this.hidden.remove(&key);
+                                    } else {
+                                        this.hidden.insert(key.clone());
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    )
                     .child(div().w(px(10.0)).h(px(10.0)).rounded(px(2.0)).bg(color))
-                    .child(name)
-                    .child(div().text_color(rgb(0xf2f4f6)).child(text)),
+                    .child(
+                        div().flex_1().flex().flex_col().child(name).child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.muted_foreground)
+                                .child(meta),
+                        ),
+                    )
+                    .child(div().text_color(theme.foreground).child(text)),
             );
         }
         if self.using_capture() {
@@ -912,112 +1051,162 @@ impl AnalysisWindow {
                 if resolved {
                     continue;
                 }
-                row = row.child(
+                list = list.child(
                     div()
                         .px(px(8.0))
                         .py(px(4.0))
                         .text_size(px(11.0))
-                        .text_color(rgb(0xc4a574))
+                        .text_color(theme.warning)
                         .child(format!("未解析 {}", reference.key.name)),
                 );
             }
         }
-        row
+        list
     }
 
-    fn tick_row(&self, ticks: &[f64]) -> impl IntoElement {
-        let mut row = div()
-            .h(px(22.0))
-            .px(px(8.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .text_size(px(11.0))
-            .text_color(rgb(0x8b919a));
-        for tick in ticks {
-            row = row.child(format_axis(*tick, self.view.span()));
-        }
-        row
-    }
-
-    fn navigator(
-        &self,
-        overview: Vec<Sample>,
-        color_index: usize,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let domain = self.domain();
+    fn track_stack(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let gaps = self.focused_gaps();
         let view = self.view;
-        let color = series_color(color_index);
-        let nav_slot = self.nav_bounds.clone();
-        div()
-            .px(px(12.0))
-            .pb(px(12.0))
-            .h(px(52.0))
+        let width = self.plot_width();
+        let visible = self.visible_indices();
+        let plot_slot = self.plot_bounds.clone();
+        let muted = cx.theme().muted;
+        let mut stack = div()
+            .id(("tracks", self.window_id))
+            .flex_1()
+            .relative()
             .flex()
-            .items_center()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded_md()
-                    .bg(rgb(0x262a30))
-                    .text_size(px(12.0))
-                    .child("全程"),
+            .flex_col()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.dragging_plot = true;
+                    this.drag_moved = false;
+                    this.drag_origin_x = event.position.x / px(1.0);
+                    this.drag_origin_view = this.view;
+                    cx.notify();
+                }),
             )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if !this.dragging_plot {
+                    return;
+                }
+                let Some(bounds) = this.plot_bounds.get() else {
+                    return;
+                };
+                let width = (bounds.size.width / px(1.0)).max(1.0);
+                let dx = event.position.x / px(1.0) - this.drag_origin_x;
+                if dx.abs() > 3.0 {
+                    this.drag_moved = true;
+                }
+                if this.drag_moved {
+                    let delta = -f64::from(dx / width) * this.drag_origin_view.span();
+                    this.view = waveform::pan_range(this.domain(), this.drag_origin_view, delta);
+                    this.describe_playhead();
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                    if this.dragging_plot && !this.drag_moved {
+                        if let Some(bounds) = this.plot_bounds.get() {
+                            if let Some(fraction) = Self::x_fraction(bounds, event.position) {
+                                this.seek_fraction(fraction);
+                            }
+                        }
+                    }
+                    this.dragging_plot = false;
+                    this.drag_moved = false;
+                    cx.notify();
+                }),
+            )
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                let delta = match event.delta {
+                    gpui_kit::ScrollDelta::Pixels(pixels) => pixels.y / px(1.0),
+                    gpui_kit::ScrollDelta::Lines(lines) => lines.y * 16.0,
+                };
+                if delta.abs() < 0.1 {
+                    return;
+                }
+                let factor = if delta > 0.0 { 0.9 } else { 1.1 };
+                this.zoom(factor);
+                cx.notify();
+            }))
             .child(
+                canvas(
+                    move |bounds, _, _| {
+                        plot_slot.set(Some(bounds));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            );
+        if visible.is_empty() {
+            return stack.child(
                 div()
                     .flex_1()
-                    .h(px(36.0))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                            this.dragging_nav = true;
-                            if let Some(bounds) = this.nav_bounds.get() {
-                                if let Some(fraction) = paint::x_fraction(bounds, event.position) {
-                                    this.pan_navigator(fraction);
-                                    cx.notify();
-                                }
-                            }
-                        }),
-                    )
-                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                        if !this.dragging_nav {
-                            return;
-                        }
-                        if let Some(bounds) = this.nav_bounds.get() {
-                            if let Some(fraction) = paint::x_fraction(bounds, event.position) {
-                                this.pan_navigator(fraction);
-                                cx.notify();
-                            }
-                        }
-                    }))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                            this.dragging_nav = false;
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        canvas(
-                            move |bounds, _, _| {
-                                nav_slot.set(Some(bounds));
-                            },
-                            move |bounds, _, window, _| {
-                                paint::paint_navigator(
-                                    bounds, window, &overview, domain, view, color,
-                                );
-                            },
-                        )
-                        .size_full(),
-                    ),
-            )
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("勾选左侧信号以显示轨道"),
+            );
+        }
+        let last = visible.len() - 1;
+        for (row, index) in visible.into_iter().enumerate() {
+            stack = stack.child(div().flex_1().min_h(px(72.0)).child(tracks::track_row(
+                self.window_id,
+                index,
+                self.signal_samples(index),
+                &gaps,
+                view,
+                width,
+                &self.signal_unit(index),
+                &self.signal_name(index),
+                series_color(index, cx),
+                self.show_band,
+                row == last,
+                true,
+                muted,
+            )));
+        }
+        stack
+    }
+
+    fn overview_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let gaps = self.focused_gaps();
+        let domain = self.domain();
+        let focused = self.focused.min(self.signal_count().saturating_sub(1));
+        let samples = if self.using_capture() && !self.session.overview.is_empty() {
+            self.session.overview.as_slice()
+        } else {
+            self.signal_samples(focused)
+        };
+        let color = series_color(focused, cx);
+        div()
+            .px(px(12.0))
+            .pb(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(div().h(px(48.0)).child(tracks::overview_chart(
+                self.window_id,
+                samples,
+                &gaps,
+                domain,
+                self.plot_width(),
+                &self.signal_unit(focused),
+                &self.signal_name(focused),
+                color,
+                cx.theme().muted,
+            )))
+            .child(Slider::new(&self.slider).accessibility_label("可见时间范围"))
             .child(
                 div()
                     .text_size(px(12.0))
-                    .text_color(rgb(0xb7bdc4))
+                    .text_color(cx.theme().muted_foreground)
                     .child(format_playhead(self.playhead())),
             )
     }

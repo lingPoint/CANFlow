@@ -18,6 +18,7 @@ use canflow_core::waveform::{Gap, Sample, TimeRange};
 static STORE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct Band {
     pub t0: f64,
     pub t1: f64,
@@ -30,6 +31,7 @@ pub struct SeriesSlice {
     pub key: SignalKey,
     pub unit: String,
     pub samples: Vec<Sample>,
+    #[allow(dead_code)]
     pub bands: Vec<Band>,
 }
 

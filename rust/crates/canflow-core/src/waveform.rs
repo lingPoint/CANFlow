@@ -1,8 +1,9 @@
-//! Step-curve geometry for offline CAN traces.
+//! Step-curve sampling for offline CAN traces.
 //!
 //! History-style charts hold each sample until the next one, break the curve
-//! across a gap, and may draw a min–max band when several samples share a
-//! bucket. This module is the drawing model; the GPUI crate only paints it.
+//! across a gap, and may keep a min–max band when several samples share a
+//! bucket. This module prepares those series; the window draws them with
+//! GPUI Kit LineChart.
 
 use std::collections::BTreeMap;
 
@@ -143,6 +144,185 @@ fn maybe_flush(current: &mut Vec<Sample>, extend_to: Option<f64>, out: &mut Vec<
     if !vertices.is_empty() {
         out.push(StepSegment { vertices });
     }
+}
+
+/// One LineChart slot: a timestamp and the value the step holds there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChartSlot {
+    pub t: f64,
+    pub value: f64,
+}
+
+/// A continuous stretch of the view, already sampled for LineChart.
+///
+/// LineChart spaces points by index and cannot break a line, so each gap-free
+/// span is its own series. `share` is that span's fraction of the view.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChartSpan {
+    pub range: TimeRange,
+    pub share: f64,
+    pub slots: Vec<ChartSlot>,
+    pub lows: Vec<ChartSlot>,
+    pub highs: Vec<ChartSlot>,
+}
+
+/// Gap-free pieces of `view`, in time order.
+pub fn visible_spans(view: TimeRange, gaps: &[Gap]) -> Vec<TimeRange> {
+    if view.end <= view.start {
+        return Vec::new();
+    }
+    let mut gaps: Vec<Gap> = gaps
+        .iter()
+        .copied()
+        .filter(|gap| gap.end > gap.start && gap.start.is_finite() && gap.end.is_finite())
+        .collect();
+    gaps.sort_by(|a, b| a.start.total_cmp(&b.start));
+
+    let mut spans = Vec::new();
+    let mut cursor = view.start;
+    for gap in gaps {
+        if gap.end <= view.start || gap.start >= view.end {
+            continue;
+        }
+        let gap_start = gap.start.max(view.start);
+        if gap_start > cursor {
+            spans.push(TimeRange {
+                start: cursor,
+                end: gap_start,
+            });
+        }
+        cursor = cursor.max(gap.end.min(view.end));
+        if cursor >= view.end {
+            break;
+        }
+    }
+    if cursor < view.end {
+        spans.push(TimeRange {
+            start: cursor,
+            end: view.end,
+        });
+    }
+    spans
+}
+
+/// Slot count for a track of this pixel width. One slot is about two pixels.
+pub fn chart_slots(width_px: f32) -> usize {
+    let width = if width_px.is_finite() {
+        width_px.max(0.0)
+    } else {
+        0.0
+    };
+    ((width / 2.0).round() as usize).clamp(32, 900)
+}
+
+/// Sample the current view into LineChart spans, splitting on gaps.
+///
+/// Each span is filled with held step values so screen distance follows time.
+/// When `with_band` is set, the same slots also carry bucket lows and highs.
+pub fn chart_spans(
+    samples: &[Sample],
+    gaps: &[Gap],
+    view: TimeRange,
+    slots: usize,
+    with_band: bool,
+) -> Vec<ChartSpan> {
+    let view_span = view.span().max(1e-12);
+    let slots = slots.max(2);
+    visible_spans(view, gaps)
+        .into_iter()
+        .filter(|range| range.span() > 0.0)
+        .map(|range| {
+            let share = (range.span() / view_span).clamp(0.0, 1.0);
+            let count = ((slots as f64) * share).round() as usize;
+            let count = count.max(2);
+            let held = sample_held(samples, gaps, range, count);
+            let (lows, highs) = if with_band {
+                band_slots(samples, range, &held)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            ChartSpan {
+                range,
+                share,
+                slots: held,
+                lows,
+                highs,
+            }
+        })
+        .filter(|span| !span.slots.is_empty())
+        .collect()
+}
+
+fn sample_held(samples: &[Sample], gaps: &[Gap], range: TimeRange, count: usize) -> Vec<ChartSlot> {
+    let count = count.max(2);
+    let last = count - 1;
+    let mut held = value_at(samples, gaps, range.start).or_else(|| {
+        samples.iter().find_map(|sample| {
+            if sample.t >= range.start && sample.t < range.end {
+                value_at(samples, gaps, sample.t)
+            } else {
+                None
+            }
+        })
+    });
+    let Some(_) = held else {
+        return Vec::new();
+    };
+    let mut slots = Vec::with_capacity(count);
+    for index in 0..count {
+        let t = if index == last {
+            held_edge(range.end, range.start)
+        } else {
+            range.start + range.span() * index as f64 / last as f64
+        };
+        if let Some(value) = value_at(samples, gaps, t) {
+            held = Some(value);
+        }
+        if let Some(value) = held {
+            slots.push(ChartSlot { t, value });
+        }
+    }
+    slots
+}
+
+fn held_edge(end: f64, start: f64) -> f64 {
+    let nudged = end - 1e-9;
+    if nudged > start {
+        nudged
+    } else {
+        start
+    }
+}
+
+fn band_slots(
+    samples: &[Sample],
+    range: TimeRange,
+    held: &[ChartSlot],
+) -> (Vec<ChartSlot>, Vec<ChartSlot>) {
+    if held.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let buckets = merge_buckets(samples, range, held.len());
+    let mut lows = Vec::with_capacity(held.len());
+    let mut highs = Vec::with_capacity(held.len());
+    for slot in held {
+        let bucket = buckets
+            .iter()
+            .min_by(|a, b| (a.t - slot.t).abs().total_cmp(&(b.t - slot.t).abs()));
+        let (low, high) = match bucket {
+            Some(bucket) => (bucket.low, bucket.high),
+            None => (slot.value, slot.value),
+        };
+        lows.push(ChartSlot {
+            t: slot.t,
+            value: low,
+        });
+        highs.push(ChartSlot {
+            t: slot.t,
+            value: high,
+        });
+    }
+    (lows, highs)
 }
 
 /// Collapse samples in `range` into at most `buckets` min/max buckets.
@@ -445,5 +625,34 @@ mod tests {
         assert!((high - low) > 1.0);
         let (flat_low, flat_high) = pad_axis(5.0, 5.0);
         assert_eq!((flat_low, flat_high), (4.0, 6.0));
+    }
+
+    #[test]
+    fn chart_spans_split_on_gaps_and_keep_time_share() {
+        let samples = [
+            sample(0.0, 1.0),
+            sample(2.0, 3.0),
+            sample(6.0, 5.0),
+            sample(8.0, 5.0),
+        ];
+        let gaps = [Gap {
+            start: 4.0,
+            end: 6.0,
+        }];
+        let view = TimeRange {
+            start: 0.0,
+            end: 8.0,
+        };
+        let spans = chart_spans(&samples, &gaps, view, 80, true);
+        assert_eq!(spans.len(), 2);
+        assert!((spans[0].share - 0.5).abs() < 1e-9);
+        assert!((spans[1].share - 0.25).abs() < 1e-9);
+        assert!(spans[0].slots.iter().all(|slot| slot.t < 4.0));
+        assert!(spans[1].slots.iter().all(|slot| slot.t >= 6.0));
+        assert_eq!(spans[0].slots.first().map(|slot| slot.value), Some(1.0));
+        assert_eq!(spans[0].lows.len(), spans[0].slots.len());
+        assert_eq!(spans[0].highs.len(), spans[0].slots.len());
+        assert!(chart_slots(10.0) >= 32);
+        assert!(chart_slots(4000.0) <= 900);
     }
 }
