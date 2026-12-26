@@ -84,8 +84,6 @@ Windows zip of the GPUI desktop app (``canflow-rs.exe``) from commit ``$env:GITH
 
 This preview is a prerelease. A later ``v*`` tag that matches the GPUI app version publishes this same zip as the formal latest release.
 
-The previous Python product release stays at https://github.com/lingPoint/CANFlow/releases/tag/v3.1.4
-
 Offline replay only. The zip contains no BLF or DBC files.
 License: PolyForm Noncommercial 1.0.0.
 "@
