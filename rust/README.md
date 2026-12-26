@@ -21,7 +21,9 @@ cargo run -p canflow-app
 
 分析窗口依赖 [GPUI Kit 1.1.0](https://crates.io/crates/gpui-kit)。它锁定官方 GPUI 0.3.0，并带上 `gpui-component` 与默认图标。应用只声明 `gpui-kit`，通过 `gpui_kit::*` 使用 GPUI。
 
-`cargo run -p canflow-app` 打开两个独立分析窗口。没有文件时使用合成轨迹。打开真实记录：
+Windows 预览包不是上面的 `cargo run`，也不是仓库根目录的 Python `CANFlow.exe`。见 [Windows 预览包](#windows-预览包)。
+
+`cargo run -p canflow-app` 打开两个独立分析窗口。没有文件时窗口停在导入 BLF，不画合成轨迹。打开真实记录：
 
 ```bash
 cargo run -p canflow-app -- --blf 记录.blf --dbc 0:数据库.dbc
@@ -29,7 +31,7 @@ cargo run -p canflow-app -- --project 工程.canflow.json --blf 记录.blf
 cargo run -p canflow-app -- --help
 ```
 
-窗口里也可以「导入 BLF」「配置 DBC」「打开/保存项目」「导入/导出信号组」。文件对话框走系统选择器；没有图形对话框时用上面的命令行。
+窗口里「配置 DBC」打开通道映射（指定 DBC、新增通道、删除映射、最近 DBC、报文匹配率），「添加信号」打开可搜索的勾选列表，信号组的替换、追加、保存、删除、导入和导出都在这个对话框里。指定文件时仍走系统选择器；没有图形界面时用上面的命令行。
 
 ## 本里程碑已经做了什么
 
@@ -42,15 +44,18 @@ cargo run -p canflow-app -- --help
   - **工程与信号组**：读写 schema_version 1 的 `.canflow.json` / `.canflow-signals.json`。未知字段原样保留。版本不是 1 就报错，不静默丢字段。
   - **窗口集合**：默认打开两个独立分析窗口；Ctrl+W 不能关掉最后一个。Ctrl+Shift+N 再开一个，Ctrl+Tab 在平台返回的窗口列表上切换。
   - **解码线程**：选定信号在后台写入 SQLite。可在容器和样本批次之间停止。单个超大容器的解压还不能从中间打断。
-- `crates/canflow-app`：GPUI Kit 分析窗口。工具栏按钮来自 Kit；曲线仍自定义绘制（不用 gpui-d3rs，也不改用 Kit 的通用折线图）：
-  - 深色底
-  - 顶部读数：色块、信号名、播放头处的当前值
-  - 青色阶梯线和半透明填充、淡竖网格、底部时间
-  - 曲线在空档处断开，空档画斜纹
-  - 样本合成桶时可选最小–最大带
-  - 下方导航条标出当前可见窗口
+- `crates/canflow-app`：GPUI Kit 分析窗口。两行顶栏、左侧信号列表、分轨道曲线和底栏都用 Kit：
+  - `TitleBar` 放窗口和项目操作，下一行 `Toolbar` 放导入、配置 DBC、添加信号、回放和显示设置
+  - 浅色和深色用 Kit 的 Default Light / Default Dark，选择记在本机
+  - 「配置 DBC」打开通道表对话框，按通道指定 DBC；工具栏不再另放通道选择
+  - 左侧信号列表用 Checkbox 控制轨道是否显示
+  - 每条可见轨道一条 `LineChart.step_after`，空档切开后留空
+  - 最小–最大打开时再叠一层不接收指针的低值和高值折线
+  - 轨道外层处理拖动和滚轮，改时间窗后再把点交给图表
+  - 下方全程走势用不可交互的 `LineChart`，可见范围用范围 Slider
   - 播放头表示正在查看的时刻。回放、暂停、停止、点击或方向键跳转都作用在这条时间轴上
   - 测量间隔吸附到当前视野里最近的采样点
+  - 底部 `StatusBar` 显示当前步骤、游标读数和解码进度
   - 项目和信号组按 schema_version 1 打开和保存，未知字段、未解析信号和空指纹匹配都保留
   - 这是离线回放，不是 Argus 那种跟到「现在」的系统监控，也没有进程表
 
@@ -78,11 +83,39 @@ cargo run -p canflow-app -- --help
 
 定义指纹可以用同一套 JSON 再比一次 SHA-256。`definition_payload` 就是那条 JSON。
 
+## Windows 预览包
+
+English: this is a separate Windows zip of the GPUI app, `canflow-rs.exe` inside `canflow-rs-windows-x86_64.zip`. It is not CANFlow 3.1.4 and it is not `CANFlow.exe`. The Python workflow [`.github/workflows/build-windows-exe.yml`](../.github/workflows/build-windows-exe.yml) is unchanged.
+
+在 Windows 上打包（Linux 上不能编出这个 EXE；GPUI 的 release 构建要用 Windows SDK 里的 `fxc.exe` 把 HLSL 编进程序，并用 MSVC 链接）。需要：
+
+- Rust stable，以及目标 `x86_64-pc-windows-msvc`（脚本会执行 `rustup target add`）
+- Visual Studio Build Tools 的「使用 C++ 的桌面开发」，包含 MSVC 和 Windows 10/11 SDK。SDK 提供 `fxc.exe`（着色器）和 `rc.exe`（图标与版本信息）
+
+在仓库根目录：
+
+```powershell
+./scripts/build_rust_windows.ps1
+```
+
+产物是 `rust/dist/canflow-rs-windows-x86_64.zip`。里面是 `canflow-rs.exe`、`LICENSE.md`（PolyForm Noncommercial 1.0.0）和 `README.txt`。没有 BLF、DBC，也没有 Python 版的 `CANFlow.exe`。脚本用 `-C target-feature=+crt-static` 静态链接 C 运行库；如果链接结果仍依赖 VC++ 运行库 DLL，脚本会从本机的 VC 可再发行目录把那些 DLL 放进同一个目录。Direct3D 11 用系统自带的 DLL，不另外附带。
+
+若本机 SDK 版本不是 GPUI 写死的 `10.0.26100.0`，脚本会选用已安装 SDK 里最新的 x64 `fxc.exe`，并设置 `GPUI_FXC_PATH`。也可以自己先设置这个环境变量。
+
+本地 `cargo run -p canflow-app` 的程序名仍是 `canflow`。打进 zip 时改名为 `canflow-rs.exe`，避免和 Python 产品的 `CANFlow.exe` 弄混。Release 构建是 Windows GUI 子系统：双击不会弹出控制台；在已有控制台里运行 `canflow-rs.exe --help` 仍会打印用法。
+
+CI 是 [`.github/workflows/build-rust-windows.yml`](../.github/workflows/build-rust-windows.yml)，跑在 `windows-latest` 上，和 Python 的 `Build Windows EXE` 分开：
+
+- 改动 `rust/`、上述脚本或这个 workflow 的 pull request，以及推到 `main` 的同类提交，会编译并上传工件 `canflow-rs-windows-x86_64-<完整 SHA>`。Pull request 只上传工件，不创建 GitHub Release。
+- 推到 `main`，或在 Actions 里对手动运行 **Build Rust Windows package**（`workflow_dispatch`），还会发布预发布版本。标签是 `canflow-rs-<完整 SHA>`，标题是 `CANFlow Rust preview <短 SHA> (not 3.1.4)`，标记为 prerelease，并且 `--latest=false`，因此不会取代 [v3.1.4](https://github.com/lingPoint/CANFlow/releases/tag/v3.1.4)。
+- 不要为这个预览包打 `v*` 标签。`v*` 仍只留给 Python 正式版，且必须等于 `canflow/__init__.py` 里的 `__version__`。
+
+手动触发：打开仓库的 Actions → **Build Rust Windows package** → Run workflow，选中要构建的分支。跑完后，该次运行的 Artifacts 里有 zip；除 pull request 事件外，同一提交还会出现在 Releases 的预发布列表中。
+
 ## 下一步
 
 - 解码进行中按当前视野优先补画，并允许在单个大容器内部取消
 - 信号列表超过十几个时的搜索和滚动
-- Windows 可执行文件打包；EXE 不内置 BLF/DBC
 - 与 Python 3.1.4 的黄金对照
 
 不做的事：实时总线录制、Python 绑定、把 Argus 源码引进来。

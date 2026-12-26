@@ -917,6 +917,7 @@ name = "canflow-app"
 version = "0.1.0"
 dependencies = [
  "canflow-core",
+ "embed-resource",
  "gpui-kit",
  "rfd",
 ]

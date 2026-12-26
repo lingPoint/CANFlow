@@ -126,6 +126,15 @@ pub fn format_axis(timestamp: f64, span_seconds: f64) -> String {
     }
 }
 
+/// Chart axis and tooltip text. Relative mode matches the window's offset readout.
+pub fn format_chart_time(timestamp: f64, span_seconds: f64, relative: bool, origin: f64) -> String {
+    if relative {
+        format!("{:.3} s", timestamp - origin)
+    } else {
+        format_axis(timestamp, span_seconds)
+    }
+}
+
 pub fn format_playhead(timestamp: f64) -> String {
     let civil = civil_from_unix(timestamp);
     format!(
@@ -174,6 +183,14 @@ mod tests {
         assert_eq!(
             format_axis(stamp + 6.0 * 3600.0, 3.0 * 86400.0),
             "11月9日 06:00"
+        );
+        assert_eq!(
+            format_chart_time(stamp + 1.25, 30.0, true, stamp),
+            "1.250 s"
+        );
+        assert_eq!(
+            format_chart_time(stamp + 1.25, 30.0, false, stamp),
+            format_axis(stamp + 1.25, 30.0)
         );
     }
 }
