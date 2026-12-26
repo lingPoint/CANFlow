@@ -923,6 +923,7 @@ impl AnalysisWindow {
     }
 
     fn command_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
         let playing = matches!(self.playback.transport, Transport::Playing { .. });
         let paused = matches!(self.playback.transport, Transport::Paused { .. });
         let stopped = matches!(self.playback.transport, Transport::Stopped);
@@ -930,6 +931,7 @@ impl AnalysisWindow {
         let can_pause = playing;
         let can_stop = playing || paused || self.session.is_running();
         let can_signals = !self.session.available.is_empty() || !self.using_capture();
+        let dbc_channel = self.dbc_channel;
         Toolbar::new("analysis-toolbar")
             .w_full()
             .px(px(8.0))
@@ -963,6 +965,37 @@ impl AnalysisWindow {
                         this.pick_dbc();
                         cx.notify();
                     })),
+            )
+            .content(
+                Button::new("dbc-channel")
+                    .label(format!("通道 {dbc_channel}"))
+                    .dropdown_caret(true)
+                    .tooltip("选择下一个 DBC 要配置到的通道")
+                    .dropdown_menu({
+                        let view = view.clone();
+                        move |menu, _, _| {
+                            let mut menu = menu.accessibility_label("DBC 通道");
+                            for candidate in 0..4u16 {
+                                menu = menu.item(
+                                    PopupMenuItem::new(format!("通道 {candidate}"))
+                                        .checked(candidate == dbc_channel)
+                                        .on_click({
+                                            let view = view.clone();
+                                            move |_, _, cx| {
+                                                let _ = view.update(cx, |this, cx| {
+                                                    this.dbc_channel = candidate;
+                                                    this.set_status(format!(
+                                                        "下一个 DBC 将配置到通道 {candidate}"
+                                                    ));
+                                                    cx.notify();
+                                                });
+                                            }
+                                        }),
+                                );
+                            }
+                            menu
+                        }
+                    }),
             )
             .child(
                 Button::new("add-signal")
