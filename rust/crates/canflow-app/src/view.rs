@@ -931,8 +931,30 @@ impl Render for AnalysisWindow {
         let reading = waveform::value_at(self.focused_samples(), &self.focused_gaps(), playhead);
         let tracks = self.track_stack(cx);
         let overview = self.overview_bar(cx);
-        let body = if self.using_capture() && self.visible_indices().is_empty() && self.signal_count() == 0
-        {
+        let body = if self.using_capture() && self.signal_count() == 0 {
+            let configured = !self.session.dbc_files.is_empty();
+            let prompt = if configured {
+                "添加信号后显示轨道。"
+            } else {
+                "为通道指定 DBC，然后添加信号。"
+            };
+            let action = if configured {
+                Button::new("empty-add-signal")
+                    .primary()
+                    .label("添加信号")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_signals(window, cx);
+                        cx.notify();
+                    }))
+            } else {
+                Button::new("empty-config-dbc")
+                    .primary()
+                    .label("配置 DBC")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_mapping(window, cx);
+                        cx.notify();
+                    }))
+            };
             div()
                 .flex_1()
                 .flex()
@@ -942,16 +964,8 @@ impl Render for AnalysisWindow {
                 .gap(px(10.0))
                 .p(px(20.0))
                 .text_color(cx.theme().muted_foreground)
-                .child("导入 BLF 后，再为通道指定 DBC，然后添加信号。")
-                .child(
-                    Button::new("empty-import-blf")
-                        .primary()
-                        .label("导入 BLF")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.pick_blf();
-                            cx.notify();
-                        })),
-                )
+                .child(prompt)
+                .child(action)
                 .into_any_element()
         } else {
             div()
@@ -967,6 +981,7 @@ impl Render for AnalysisWindow {
                         .child(
                             div()
                                 .size_full()
+                                .overflow_hidden()
                                 .flex()
                                 .flex_col()
                                 .child(tracks)

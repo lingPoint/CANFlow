@@ -18,7 +18,7 @@ use gpui_kit::{
 
 /// Width of the y-axis label column. Plot pieces stay aligned because every
 /// LineChart in the row uses the same inset: none.
-pub const AXIS_WIDTH: f32 = 76.0;
+pub const AXIS_WIDTH: f32 = 104.0;
 
 #[derive(Clone)]
 pub struct PlotPoint {
