@@ -39,7 +39,7 @@ python -m venv .venv
 .venv\Scripts\python.exe run.py
 ```
 
-上一版 Python 产品发布仍是 [v3.1.4](https://github.com/lingPoint/CANFlow/releases/tag/v3.1.4) 的 `CANFlow.exe`。Python 工作流不再把 `v*` 标签发布为 latest。分支提交仍可生成以提交 SHA 命名的 Python 预发布。
+上一版 Python 产品发布仍是 [v3.1.4](https://github.com/lingPoint/CANFlow/releases/tag/v3.1.4) 的 `CANFlow.exe`。Python 版本不再更新，也不再发布任何 GitHub Release，包括原来的 `build-<提交>` 预发布。已有的 v3.1.4 发布保持不动。
 
 本地打包 GPUI zip：
 
