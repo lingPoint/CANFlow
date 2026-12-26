@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::Instant;
 
-use canflow_core::blf::{read_frames, RecordedFrame};
+use canflow_core::blf::{read_frame_tail, RecordedFrame};
 use canflow_core::replay::{Playback, ReplayPlan, Transport};
 use canflow_core::timeutil::format_playhead;
 use canflow_core::waveform::{self, Gap, Sample, StoredBand, TimeRange};
@@ -34,7 +34,7 @@ use gpui_kit::{
 use crate::capture::{Band, CaptureSession};
 use crate::chrome;
 use crate::launch::Launch;
-use crate::tracks::{self, series_color, AXIS_WIDTH, RIGHT_GUTTER};
+use crate::tracks::{self, series_color, TimeLabels, AXIS_WIDTH, RIGHT_GUTTER};
 
 struct Shell {
     count: usize,
@@ -211,6 +211,7 @@ pub(crate) struct AnalysisWindow {
     time_relative: bool,
     raw_frames: Vec<RecordedFrame>,
     raw_note: String,
+    raw_load: u64,
     _slider: Subscription,
     _release: gpui_kit::Subscription,
 }
@@ -275,6 +276,7 @@ impl AnalysisWindow {
             time_relative: false,
             raw_frames: Vec::new(),
             raw_note: String::new(),
+            raw_load: 0,
             _slider: slider_sub,
             _release: release,
         };
@@ -818,26 +820,44 @@ impl AnalysisWindow {
         }
     }
 
-    fn load_raw_frames(&mut self) {
+    fn time_labels(&self) -> TimeLabels {
+        TimeLabels {
+            relative: self.time_relative,
+            origin: self.domain().start,
+        }
+    }
+
+    fn load_raw_frames(&mut self, cx: &mut Context<Self>) {
         self.raw_frames.clear();
+        self.raw_load = self.raw_load.wrapping_add(1);
         if self.session.blf.is_empty() {
             self.raw_note = "请先导入 BLF".into();
             return;
         }
-        let mut frames = Vec::new();
-        for path in &self.session.blf {
-            match read_frames(path) {
-                Ok(mut file_frames) => frames.append(&mut file_frames),
-                Err(error) => {
-                    self.raw_note = error.to_string();
+        let token = self.raw_load;
+        let paths = self.session.blf.clone();
+        self.raw_note = "正在读取最近报文".into();
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_spawn(async move {
+                    read_frame_tail(&paths, 1000).map_err(|error| error.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.raw_load != token || !this.show_raw {
                     return;
                 }
-            }
-        }
-        frames.sort_by(|left, right| left.timestamp.total_cmp(&right.timestamp));
-        let keep = frames.len().saturating_sub(1000);
-        self.raw_frames = frames.split_off(keep);
-        self.raw_note = format!("最近 {} 条报文", self.raw_frames.len());
+                match loaded {
+                    Ok(frames) => {
+                        this.raw_note = format!("最近 {} 条报文", frames.len());
+                        this.raw_frames = frames;
+                    }
+                    Err(error) => this.raw_note = error,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn dbc_summary(&self) -> String {
@@ -1231,7 +1251,7 @@ impl AnalysisWindow {
                         this.show_display = false;
                         this.show_files = false;
                         if this.show_raw {
-                            this.load_raw_frames();
+                            this.load_raw_frames(cx);
                         }
                         cx.notify();
                     })),
@@ -1574,6 +1594,7 @@ impl AnalysisWindow {
                 row == last,
                 true,
                 muted,
+                self.time_labels(),
             )));
         }
         let theme = cx.theme();
@@ -1623,6 +1644,7 @@ impl AnalysisWindow {
                         &self.signal_name(focused),
                         color,
                         cx.theme().muted,
+                        self.time_labels(),
                     )))
                     .child(
                         div()

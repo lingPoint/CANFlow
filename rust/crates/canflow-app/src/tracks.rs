@@ -3,7 +3,7 @@
 //! Sampling, buckets and gaps stay in `canflow_core::waveform`. This module
 //! only turns those slots into Kit charts.
 
-use canflow_core::timeutil::format_axis;
+use canflow_core::timeutil::format_chart_time;
 use canflow_core::waveform::{
     axis_span_with_bands, chart_slots, chart_spans_with_bands, ChartSlot, Gap, Sample, StoredBand,
     TimeRange,
@@ -20,7 +20,21 @@ use gpui_kit::{
 /// LineChart in the row uses the same inset: none.
 pub const AXIS_WIDTH: f32 = 104.0;
 /// Room kept past the last time tick so its label stays inside the plot.
-pub const RIGHT_GUTTER: f32 = 56.0;
+/// Relative offsets such as `12345.678 s` need a little more than a clock label.
+pub const RIGHT_GUTTER: f32 = 72.0;
+
+/// How chart axis labels and tooltips write a timestamp.
+#[derive(Clone, Copy)]
+pub struct TimeLabels {
+    pub relative: bool,
+    pub origin: f64,
+}
+
+impl TimeLabels {
+    fn text(self, timestamp: f64, span: f64) -> SharedString {
+        format_chart_time(timestamp, span, self.relative, self.origin).into()
+    }
+}
 
 #[derive(Clone)]
 pub struct PlotPoint {
@@ -57,13 +71,13 @@ fn band_color(color: Hsla) -> Hsla {
     }
 }
 
-pub fn points_for(slots: &[ChartSlot], span: f64) -> Vec<PlotPoint> {
+pub fn points_for(slots: &[ChartSlot], span: f64, labels: TimeLabels) -> Vec<PlotPoint> {
     slots
         .iter()
         .map(|slot| PlotPoint {
-            label: format_axis(slot.t, span).into(),
+            label: labels.text(slot.t, span),
             value: slot.value,
-            time_label: format_axis(slot.t, span).into(),
+            time_label: labels.text(slot.t, span),
         })
         .collect()
 }
@@ -149,6 +163,7 @@ pub fn track_row(
     show_x_axis: bool,
     show_y_axis: bool,
     muted: Hsla,
+    labels: TimeLabels,
 ) -> gpui_kit::Div {
     let plot_width = if show_y_axis {
         (width_px - AXIS_WIDTH - RIGHT_GUTTER).max(32.0)
@@ -192,19 +207,19 @@ pub fn track_row(
 
     let axis_data = spans
         .first()
-        .map(|span| points_for(&span.slots, view.span()))
+        .map(|span| points_for(&span.slots, view.span(), labels))
         .filter(|points| points.len() >= 2)
         .unwrap_or_else(|| {
             vec![
                 PlotPoint {
-                    label: format_axis(view.start, view.span()).into(),
+                    label: labels.text(view.start, view.span()),
                     value: low,
-                    time_label: format_axis(view.start, view.span()).into(),
+                    time_label: labels.text(view.start, view.span()),
                 },
                 PlotPoint {
-                    label: format_axis(view.end, view.span()).into(),
+                    label: labels.text(view.end, view.span()),
                     value: high,
-                    time_label: format_axis(view.end, view.span()).into(),
+                    time_label: labels.text(view.end, view.span()),
                 },
             ]
         });
@@ -221,7 +236,7 @@ pub fn track_row(
                 stack = stack.child(div().absolute().inset_0().child(div().size_full().child(
                     track_chart(
                         chart_id("band-low", window_id, signal_index, span_index),
-                        points_for(&span.lows, view.span()),
+                        points_for(&span.lows, view.span(), labels),
                         band_color(color),
                         (low, high),
                         unit_text.clone(),
@@ -235,7 +250,7 @@ pub fn track_row(
                 stack = stack.child(div().absolute().inset_0().child(div().size_full().child(
                     track_chart(
                         chart_id("band-high", window_id, signal_index, span_index),
-                        points_for(&span.highs, view.span()),
+                        points_for(&span.highs, view.span(), labels),
                         band_color(color),
                         (low, high),
                         unit_text.clone(),
@@ -249,7 +264,7 @@ pub fn track_row(
             }
             stack = stack.child(div().size_full().child(track_chart(
                 chart_id("step", window_id, signal_index, span_index),
-                points_for(&span.slots, view.span()),
+                points_for(&span.slots, view.span(), labels),
                 color,
                 (low, high),
                 unit_text.clone(),
@@ -359,6 +374,7 @@ pub fn overview_chart(
     name: &str,
     color: Hsla,
     muted: Hsla,
+    labels: TimeLabels,
 ) -> gpui_kit::Div {
     let mut row = div().flex().size_full();
     row = row.child(div().w(px(AXIS_WIDTH)).h_full());
@@ -377,5 +393,6 @@ pub fn overview_chart(
         false,
         false,
         muted,
+        labels,
     )))
 }
