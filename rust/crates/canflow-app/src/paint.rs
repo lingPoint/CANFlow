@@ -161,13 +161,17 @@ pub fn paint_navigator(
     domain: TimeRange,
     view: TimeRange,
     color: Hsla,
+    background: Hsla,
+    border: Hsla,
+    highlight: Hsla,
+    radius: Pixels,
 ) {
     window.paint_quad(quad(
         bounds,
-        px(9.0),
-        hsla(0.0, 0.0, 0.12, 1.0),
+        radius,
+        background,
         px(1.0),
-        with_alpha(color, 0.85),
+        border,
         Default::default(),
     ));
     let inner = inset(bounds, px(6.0));
@@ -214,16 +218,16 @@ pub fn paint_navigator(
     let window_span = canflow_core::waveform::navigator_window(domain, view);
     let left = inner.origin.x + inner.size.width * window_span.left as f32;
     let width = (inner.size.width * window_span.width as f32).max(px(8.0));
-    let highlight = Bounds {
+    let highlight_bounds = Bounds {
         origin: point(left, inner.origin.y),
         size: gpui_kit::size(width, inner.size.height),
     };
     window.paint_quad(quad(
-        highlight,
-        px(6.0),
-        hsla(0.53, 0.55, 0.62, 0.16),
+        highlight_bounds,
+        radius,
+        with_alpha(highlight, 0.16),
         px(1.5),
-        color,
+        highlight,
         Default::default(),
     ));
 }

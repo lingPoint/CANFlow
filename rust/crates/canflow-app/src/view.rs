@@ -1343,6 +1343,11 @@ impl AnalysisWindow {
         let domain = self.domain();
         let view = self.view;
         let color = series_color(color_index);
+        let theme = cx.theme();
+        let background = theme.muted;
+        let border = theme.border;
+        let highlight = theme.primary;
+        let radius = theme.radius;
         let nav_slot = self.nav_bounds.clone();
         div()
             .px(px(12.0))
@@ -1401,7 +1406,8 @@ impl AnalysisWindow {
                             },
                             move |bounds, _, window, _| {
                                 paint::paint_navigator(
-                                    bounds, window, &overview, domain, view, color,
+                                    bounds, window, &overview, domain, view, color, background,
+                                    border, highlight, radius,
                                 );
                             },
                         )
