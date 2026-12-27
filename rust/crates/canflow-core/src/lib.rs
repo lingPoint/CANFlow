@@ -1,7 +1,7 @@
 //! Offline CAN/CAN FD analysis core for the Rust rewrite of CANFlow.
 //!
 //! This crate holds the library behavior of the GPUI desktop app: BLF frames
-//! and a container time index, DBC decode, a WAL sample store, and sequential
+//! and a container time index, DBC decode, an in-memory sample store, and sequential
 //! multi-file replay planning. Decode rules follow the Python 3.1.4 product.
 //! It does not record a live bus.
 //!
@@ -135,8 +135,7 @@ BO_ 256 Engine: 8 ECU
         assert_eq!(rows.len(), 2);
         assert!((rows[0].2 - 1000.0).abs() < 1e-6);
 
-        let db_path = dir.join("samples.sqlite");
-        let mut store = SampleStore::open(&db_path).unwrap();
+        let store = SampleStore::new();
         store.write_samples(&rows).unwrap();
         let found = store
             .nearest_sample(

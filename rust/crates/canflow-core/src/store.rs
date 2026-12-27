@@ -1,16 +1,16 @@
-//! SQLite sample cache.
+//! In-memory sample cache.
 //!
-//! The schema follows CANFlow 3.1.4: a WAL sample table plus two overview
-//! resolutions. Raw samples stay authoritative for cursors. Overview rows are
-//! only a drawing summary.
+//! Each signal keeps time-ordered raw samples plus two overview resolutions.
+//! Raw samples stay authoritative for cursors. Overview rows are only a drawing
+//! summary. Decode and the UI share one store through a read-write lock.
 
-use std::collections::HashMap;
-use std::path::Path;
-use std::time::Duration;
-
-use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, RwLock};
 
 use crate::error::{Error, Result};
+
+const FINE_BUCKETS: f64 = 25600.0;
+const COARSE_FACTOR: i64 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlotPoint {
@@ -20,55 +20,45 @@ pub struct PlotPoint {
     pub sample: f64,
 }
 
+#[derive(Clone, Debug, Default)]
+struct OverviewCell {
+    first_ts: f64,
+    first_value: f64,
+    low: f64,
+    high: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SignalData {
+    /// Sorted by timestamp, then value. Exact `(timestamp, value)` pairs are unique.
+    samples: Vec<(f64, f64)>,
+    fine: BTreeMap<i64, OverviewCell>,
+    coarse: BTreeMap<i64, OverviewCell>,
+}
+
+#[derive(Debug, Default)]
+struct StoreInner {
+    signals: HashMap<String, SignalData>,
+    overview: Option<(f64, f64)>,
+}
+
+#[derive(Clone, Default)]
 pub struct SampleStore {
-    conn: Connection,
+    inner: Arc<RwLock<StoreInner>>,
+}
+
+impl std::fmt::Debug for SampleStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SampleStore").finish_non_exhaustive()
+    }
 }
 
 impl SampleStore {
-    pub fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        let conn = Connection::open(path)?;
-        Self::configure(conn)
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    fn configure(conn: Connection) -> Result<Self> {
-        conn.busy_timeout(Duration::from_secs(30))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS samples (
-                signal TEXT NOT NULL,
-                timestamp REAL NOT NULL,
-                value REAL NOT NULL,
-                PRIMARY KEY (signal, timestamp, value)
-            ) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS overview_config (origin REAL, step REAL);
-            CREATE TABLE IF NOT EXISTS overview (
-                signal TEXT,
-                level INTEGER,
-                bucket INTEGER,
-                first_ts REAL,
-                first_value REAL,
-                low REAL,
-                high REAL,
-                PRIMARY KEY (signal, level, bucket)
-            ) WITHOUT ROWID;",
-        )?;
-        Ok(Self { conn })
-    }
-
-    pub fn journal_mode(&self) -> Result<String> {
-        let mode: String = self
-            .conn
-            .pragma_query_value(None, "journal_mode", |row| row.get(0))?;
-        Ok(mode)
-    }
-
-    pub fn write_samples(&mut self, rows: &[(String, f64, f64)]) -> Result<()> {
+    pub fn write_samples(&self, rows: &[(String, f64, f64)]) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
@@ -84,47 +74,46 @@ impl SampleStore {
                 .then(left.1.total_cmp(&right.1))
                 .then(left.2.total_cmp(&right.2))
         });
-        let tx = self.conn.transaction()?;
-        for (signal, timestamp, value) in &ordered {
-            tx.execute(
-                "INSERT OR IGNORE INTO samples VALUES (?1, ?2, ?3)",
-                params![signal, timestamp, value],
-            )?;
+        let mut inner = self.write_guard()?;
+        if let Some((origin, step)) = inner.overview {
+            merge_overview_rows(&mut inner.signals, &ordered, origin, step);
         }
-        if let Some((origin, step)) = overview_config(&tx)? {
-            write_overview(&tx, &ordered, origin, step)?;
+        let mut index = 0;
+        while index < ordered.len() {
+            let signal = ordered[index].0.clone();
+            let start = index;
+            while index < ordered.len() && ordered[index].0 == signal {
+                index += 1;
+            }
+            let incoming: Vec<(f64, f64)> = ordered[start..index]
+                .iter()
+                .map(|(_, timestamp, value)| (*timestamp, *value))
+                .collect();
+            let data = inner.signals.entry(signal).or_default();
+            merge_samples(&mut data.samples, &incoming);
         }
-        tx.commit()?;
         Ok(())
     }
 
-    pub fn configure_overview(&mut self, first: f64, last: f64) -> Result<()> {
+    pub fn configure_overview(&self, first: f64, last: f64) -> Result<()> {
         if !first.is_finite() || !last.is_finite() || last < first {
             return Err(Error::message("无效的总览时间范围"));
         }
-        let tx = self.conn.transaction()?;
-        if overview_config(&tx)?.is_none() {
-            let step = ((last - first) / 25600.0).max(1e-6);
-            tx.execute(
-                "INSERT INTO overview_config VALUES (?1, ?2)",
-                params![first, step],
-            )?;
-            let mut stmt = tx.prepare("SELECT signal, timestamp, value FROM samples")?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, f64>(1)?,
-                        row.get::<_, f64>(2)?,
-                    ))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            drop(stmt);
-            for chunk in rows.chunks(16_000) {
-                write_overview(&tx, chunk, first, step)?;
-            }
+        let mut inner = self.write_guard()?;
+        if inner.overview.is_none() {
+            let step = ((last - first) / FINE_BUCKETS).max(1e-6);
+            inner.overview = Some((first, step));
+            let rows: Vec<(String, f64, f64)> = inner
+                .signals
+                .iter()
+                .flat_map(|(signal, data)| {
+                    data.samples
+                        .iter()
+                        .map(move |(timestamp, value)| (signal.clone(), *timestamp, *value))
+                })
+                .collect();
+            merge_overview_rows(&mut inner.signals, &rows, first, step);
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -135,26 +124,12 @@ impl SampleStore {
         start: f64,
         end: f64,
     ) -> Result<Option<(f64, f64)>> {
-        let before = self
-            .conn
-            .query_row(
-                "SELECT timestamp, value FROM samples
-                 WHERE signal = ?1 AND timestamp >= ?2 AND timestamp <= ?3
-                 ORDER BY timestamp DESC LIMIT 1",
-                params![signal, start, timestamp.min(end)],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let after = self
-            .conn
-            .query_row(
-                "SELECT timestamp, value FROM samples
-                 WHERE signal = ?1 AND timestamp >= ?2 AND timestamp <= ?3
-                 ORDER BY timestamp ASC LIMIT 1",
-                params![signal, timestamp.max(start), end],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
+        let inner = self.read_guard()?;
+        let Some(data) = inner.signals.get(signal) else {
+            return Ok(None);
+        };
+        let before = last_in_range(&data.samples, start, timestamp.min(end), true);
+        let after = first_in_range(&data.samples, timestamp.max(start), end);
         let closer = |left: (f64, f64), right: (f64, f64)| {
             if (left.0 - timestamp).abs() <= (right.0 - timestamp).abs() {
                 left
@@ -182,81 +157,52 @@ impl SampleStore {
         if end <= start {
             return Ok(Vec::new());
         }
+        let inner = self.read_guard()?;
         let width = (end - start) / max_bins as f64;
-        if let Some((origin, step)) = overview_config(&self.conn)? {
+        if let Some((origin, step)) = inner.overview {
             if width >= step {
+                let data = inner.signals.get(signal);
                 return Ok(overview_points(
-                    &self.conn, signal, start, end, max_bins, origin, step,
-                )?);
+                    data, start, end, max_bins, origin, step,
+                ));
             }
         }
-        let mut stmt = self.conn.prepare(
-            "WITH bins AS (
-                SELECT CAST((timestamp - ?1) / ?2 AS INTEGER) AS bucket,
-                       MIN(timestamp) AS first_ts,
-                       MIN(value) AS low,
-                       MAX(value) AS high
-                FROM samples
-                WHERE signal = ?3 AND timestamp BETWEEN ?4 AND ?5
-                GROUP BY bucket
-            )
-            SELECT first_ts, low, high,
-                (SELECT value FROM samples
-                 WHERE signal = ?3 AND timestamp = first_ts
-                 ORDER BY value LIMIT 1) AS sample_value
-            FROM bins ORDER BY bucket",
-        )?;
-        let rows = stmt.query_map(params![start, width, signal, start, end], |row| {
-            Ok(PlotPoint {
-                timestamp: row.get(0)?,
-                low: row.get(1)?,
-                high: row.get(2)?,
-                sample: row.get(3)?,
-            })
-        })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Error::from)
+        let Some(data) = inner.signals.get(signal) else {
+            return Ok(Vec::new());
+        };
+        Ok(raw_plot_points(&data.samples, start, end, width))
     }
 
     pub fn overview_extent(&self, signal: &str) -> Result<Option<(f64, f64)>> {
-        // MIN/MAX always yields one row; both columns are NULL when the signal is absent.
-        self.conn
-            .query_row(
-                "SELECT MIN(low), MAX(high) FROM overview WHERE signal = ?1",
-                [signal],
-                |row| {
-                    let low: Option<f64> = row.get(0)?;
-                    let high: Option<f64> = row.get(1)?;
-                    Ok(low.zip(high))
-                },
-            )
-            .map_err(Error::from)
+        let inner = self.read_guard()?;
+        let Some(data) = inner.signals.get(signal) else {
+            return Ok(None);
+        };
+        let mut low = f64::INFINITY;
+        let mut high = f64::NEG_INFINITY;
+        let mut any = false;
+        for cell in data.fine.values().chain(data.coarse.values()) {
+            any = true;
+            if cell.low < low {
+                low = cell.low;
+            }
+            if cell.high > high {
+                high = cell.high;
+            }
+        }
+        Ok(any.then_some((low, high)))
     }
 
     /// Points where a real sample exists on both sides of a viewport edge.
     pub fn viewport_edges(&self, signal: &str, start: f64, end: f64) -> Result<Vec<(f64, f64)>> {
+        let inner = self.read_guard()?;
+        let Some(data) = inner.signals.get(signal) else {
+            return Ok(Vec::new());
+        };
         let mut edges = Vec::new();
         for boundary in [start, end] {
-            let before = self
-                .conn
-                .query_row(
-                    "SELECT timestamp, value FROM samples
-                     WHERE signal = ?1 AND timestamp <= ?2
-                     ORDER BY timestamp DESC, value ASC LIMIT 1",
-                    params![signal, boundary],
-                    |row| Ok((row.get::<_, f64>(0)?, row.get::<_, f64>(1)?)),
-                )
-                .optional()?;
-            let after = self
-                .conn
-                .query_row(
-                    "SELECT timestamp, value FROM samples
-                     WHERE signal = ?1 AND timestamp >= ?2
-                     ORDER BY timestamp ASC, value ASC LIMIT 1",
-                    params![signal, boundary],
-                    |row| Ok((row.get::<_, f64>(0)?, row.get::<_, f64>(1)?)),
-                )
-                .optional()?;
+            let before = last_in_range(&data.samples, f64::NEG_INFINITY, boundary, false);
+            let after = first_in_range(&data.samples, boundary, f64::INFINITY);
             if let (Some((left_t, left_v)), Some((right_t, right_v))) = (before, after) {
                 if left_t < boundary && boundary < right_t {
                     let ratio = (boundary - left_t) / (right_t - left_t);
@@ -266,26 +212,83 @@ impl SampleStore {
         }
         Ok(edges)
     }
+
+    fn read_guard(&self) -> Result<std::sync::RwLockReadGuard<'_, StoreInner>> {
+        self.inner
+            .read()
+            .map_err(|_| Error::message("样本库锁已损坏"))
+    }
+
+    fn write_guard(&self) -> Result<std::sync::RwLockWriteGuard<'_, StoreInner>> {
+        self.inner
+            .write()
+            .map_err(|_| Error::message("样本库锁已损坏"))
+    }
 }
 
-fn overview_config(conn: &Connection) -> Result<Option<(f64, f64)>> {
-    conn.query_row("SELECT origin, step FROM overview_config", [], |row| {
-        Ok((row.get(0)?, row.get(1)?))
-    })
-    .optional()
-    .map_err(Error::from)
+fn sample_order(left: (f64, f64), right: (f64, f64)) -> std::cmp::Ordering {
+    left.0
+        .total_cmp(&right.0)
+        .then(left.1.total_cmp(&right.1))
 }
 
-fn write_overview(
-    conn: &Connection,
+fn same_sample(left: (f64, f64), right: (f64, f64)) -> bool {
+    left.0 == right.0 && left.1 == right.1
+}
+
+fn merge_samples(samples: &mut Vec<(f64, f64)>, incoming: &[(f64, f64)]) {
+    if incoming.is_empty() {
+        return;
+    }
+    if samples.is_empty() {
+        for sample in incoming {
+            if samples
+                .last()
+                .is_none_or(|last| !same_sample(*last, *sample))
+            {
+                samples.push(*sample);
+            }
+        }
+        return;
+    }
+    if sample_order(*samples.last().unwrap(), incoming[0]) != std::cmp::Ordering::Greater
+        && incoming
+            .windows(2)
+            .all(|pair| sample_order(pair[0], pair[1]) != std::cmp::Ordering::Greater)
+    {
+        for sample in incoming {
+            match samples.last() {
+                Some(last) if same_sample(*last, *sample) => {}
+                Some(last) if sample_order(*last, *sample) == std::cmp::Ordering::Greater => {
+                    insert_sample(samples, *sample);
+                }
+                _ => samples.push(*sample),
+            }
+        }
+        return;
+    }
+    for sample in incoming {
+        insert_sample(samples, *sample);
+    }
+}
+
+fn insert_sample(samples: &mut Vec<(f64, f64)>, sample: (f64, f64)) {
+    match samples.binary_search_by(|probe| sample_order(*probe, sample)) {
+        Ok(_) => {}
+        Err(index) => samples.insert(index, sample),
+    }
+}
+
+fn merge_overview_rows(
+    signals: &mut HashMap<String, SignalData>,
     rows: &[(String, f64, f64)],
     origin: f64,
     step: f64,
-) -> Result<()> {
+) {
     let mut fine: HashMap<(String, i64), [f64; 4]> = HashMap::new();
     for (signal, timestamp, value) in rows {
         let bucket = ((*timestamp - origin) / step).floor() as i64;
-        merge(
+        merge_bucket(
             &mut fine,
             (signal.clone(), bucket),
             *timestamp,
@@ -296,35 +299,58 @@ fn write_overview(
     }
     let mut coarse: HashMap<(String, i64), [f64; 4]> = HashMap::new();
     for ((signal, bucket), values) in &fine {
-        merge(
+        merge_bucket(
             &mut coarse,
-            (signal.clone(), bucket.div_euclid(16)),
+            (signal.clone(), bucket.div_euclid(COARSE_FACTOR)),
             values[0],
             values[1],
             values[2],
             values[3],
         );
     }
-    for (summary, level) in [(&fine, 0_i64), (&coarse, 1_i64)] {
-        for ((signal, bucket), values) in summary {
-            conn.execute(
-                "INSERT INTO overview VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(signal, level, bucket) DO UPDATE SET
-                 first_ts = MIN(first_ts, excluded.first_ts),
-                 first_value = CASE
-                     WHEN excluded.first_ts < first_ts THEN excluded.first_value
-                     WHEN excluded.first_ts = first_ts THEN MIN(first_value, excluded.first_value)
-                     ELSE first_value END,
-                 low = MIN(low, excluded.low),
-                 high = MAX(high, excluded.high)",
-                params![signal, level, bucket, values[0], values[1], values[2], values[3]],
-            )?;
-        }
-    }
-    Ok(())
+    apply_overview(signals, &fine, true);
+    apply_overview(signals, &coarse, false);
 }
 
-fn merge(
+fn apply_overview(
+    signals: &mut HashMap<String, SignalData>,
+    summary: &HashMap<(String, i64), [f64; 4]>,
+    fine: bool,
+) {
+    for ((signal, bucket), values) in summary {
+        let data = signals.entry(signal.clone()).or_default();
+        let target = if fine {
+            data.fine.entry(*bucket)
+        } else {
+            data.coarse.entry(*bucket)
+        };
+        match target {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(OverviewCell {
+                    first_ts: values[0],
+                    first_value: values[1],
+                    low: values[2],
+                    high: values[3],
+                });
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                let cell = slot.get_mut();
+                if (values[0], values[1]) < (cell.first_ts, cell.first_value) {
+                    cell.first_ts = values[0];
+                    cell.first_value = values[1];
+                }
+                if values[2] < cell.low {
+                    cell.low = values[2];
+                }
+                if values[3] > cell.high {
+                    cell.high = values[3];
+                }
+            }
+        }
+    }
+}
+
+fn merge_bucket(
     target: &mut HashMap<(String, i64), [f64; 4]>,
     key: (String, i64),
     timestamp: f64,
@@ -351,15 +377,93 @@ fn merge(
     }
 }
 
+fn lower_bound_ts(samples: &[(f64, f64)], timestamp: f64) -> usize {
+    samples.partition_point(|sample| sample.0 < timestamp)
+}
+
+fn upper_bound_ts(samples: &[(f64, f64)], timestamp: f64) -> usize {
+    samples.partition_point(|sample| sample.0 <= timestamp)
+}
+
+/// Last sample in `[start, end]`. When `prefer_high_value` is set, a timestamp
+/// tie keeps the largest value, matching `ORDER BY timestamp DESC LIMIT 1`.
+fn last_in_range(
+    samples: &[(f64, f64)],
+    start: f64,
+    end: f64,
+    prefer_high_value: bool,
+) -> Option<(f64, f64)> {
+    if end < start {
+        return None;
+    }
+    let lo = lower_bound_ts(samples, start);
+    let hi = upper_bound_ts(samples, end);
+    if lo >= hi {
+        return None;
+    }
+    if prefer_high_value {
+        return Some(samples[hi - 1]);
+    }
+    let timestamp = samples[hi - 1].0;
+    let mut index = hi - 1;
+    while index > lo && samples[index - 1].0 == timestamp {
+        index -= 1;
+    }
+    Some(samples[index])
+}
+
+/// First sample in `[start, end]`. Timestamp ties keep the smallest value.
+fn first_in_range(samples: &[(f64, f64)], start: f64, end: f64) -> Option<(f64, f64)> {
+    if end < start {
+        return None;
+    }
+    let lo = lower_bound_ts(samples, start);
+    let hi = upper_bound_ts(samples, end);
+    (lo < hi).then_some(samples[lo])
+}
+
+fn raw_plot_points(samples: &[(f64, f64)], start: f64, end: f64, width: f64) -> Vec<PlotPoint> {
+    let lo = lower_bound_ts(samples, start);
+    let hi = upper_bound_ts(samples, end);
+    let mut bins: BTreeMap<i64, [f64; 4]> = BTreeMap::new();
+    for &(timestamp, value) in &samples[lo..hi] {
+        let bucket = ((timestamp - start) / width) as i64;
+        match bins.get_mut(&bucket) {
+            None => {
+                bins.insert(bucket, [timestamp, value, value, value]);
+            }
+            Some(item) => {
+                if timestamp < item[0] || (timestamp == item[0] && value < item[1]) {
+                    item[0] = timestamp;
+                    item[1] = value;
+                }
+                if value < item[2] {
+                    item[2] = value;
+                }
+                if value > item[3] {
+                    item[3] = value;
+                }
+            }
+        }
+    }
+    bins.into_values()
+        .map(|values| PlotPoint {
+            timestamp: values[0],
+            sample: values[1],
+            low: values[2],
+            high: values[3],
+        })
+        .collect()
+}
+
 fn overview_points(
-    conn: &Connection,
-    signal: &str,
+    data: Option<&SignalData>,
     start: f64,
     end: f64,
     max_bins: usize,
     origin: f64,
     mut step: f64,
-) -> Result<Vec<PlotPoint>> {
+) -> Vec<PlotPoint> {
     let width = (end - start) / max_bins as f64;
     let level = if step * 16.0 <= width { 1 } else { 0 };
     step *= 16f64.powi(level);
@@ -373,46 +477,35 @@ fn overview_points(
         right = end;
     }
     let mut bins: HashMap<i64, [f64; 4]> = HashMap::new();
-    let mut stmt = conn.prepare(
-        "SELECT first_ts, first_value, low, high FROM overview
-         WHERE signal = ?1 AND level = ?2 AND bucket >= ?3 AND bucket < ?4
-         ORDER BY bucket",
-    )?;
-    let rows = stmt.query_map(params![signal, level, first_bucket, stop_bucket], |row| {
-        Ok((
-            row.get::<_, f64>(0)?,
-            row.get::<_, f64>(1)?,
-            row.get::<_, f64>(2)?,
-            row.get::<_, f64>(3)?,
-        ))
-    })?;
-    for row in rows {
-        let (timestamp, value, low, high) = row?;
-        let bucket = bin_index(timestamp, start, width, max_bins);
-        merge_bin(&mut bins, bucket, timestamp, value, low, high);
-    }
-    drop(stmt);
-    let guard = ulp(start).max(ulp(end)).max(ulp(origin)) * 2.0;
-    for (lo, hi) in [
-        (start, (left + guard).min(end)),
-        ((right - guard).max(start), end),
-    ] {
-        let mut stmt = conn.prepare(
-            "SELECT timestamp, value FROM samples
-             WHERE signal = ?1 AND timestamp BETWEEN ?2 AND ?3",
-        )?;
-        let rows = stmt.query_map(params![signal, lo, hi], |row| {
-            Ok((row.get::<_, f64>(0)?, row.get::<_, f64>(1)?))
-        })?;
-        for row in rows {
-            let (timestamp, value) = row?;
-            let bucket = bin_index(timestamp, start, width, max_bins);
-            merge_bin(&mut bins, bucket, timestamp, value, value, value);
+    if let Some(data) = data {
+        let overview = if level == 1 { &data.coarse } else { &data.fine };
+        for cell in overview.range(first_bucket..stop_bucket).map(|(_, cell)| cell) {
+            let plot_bucket = bin_index(cell.first_ts, start, width, max_bins);
+            merge_bin(
+                &mut bins,
+                plot_bucket,
+                cell.first_ts,
+                cell.first_value,
+                cell.low,
+                cell.high,
+            );
+        }
+        let guard = ulp(start).max(ulp(end)).max(ulp(origin)) * 2.0;
+        for (lo, hi) in [
+            (start, (left + guard).min(end)),
+            ((right - guard).max(start), end),
+        ] {
+            let from = lower_bound_ts(&data.samples, lo);
+            let to = upper_bound_ts(&data.samples, hi);
+            for &(timestamp, value) in &data.samples[from..to] {
+                let plot_bucket = bin_index(timestamp, start, width, max_bins);
+                merge_bin(&mut bins, plot_bucket, timestamp, value, value, value);
+            }
         }
     }
     let mut ordered: Vec<_> = bins.into_iter().collect();
     ordered.sort_by_key(|(bucket, _)| *bucket);
-    Ok(ordered
+    ordered
         .into_iter()
         .map(|(_, values)| PlotPoint {
             timestamp: values[0],
@@ -420,7 +513,7 @@ fn overview_points(
             low: values[2],
             high: values[3],
         })
-        .collect())
+        .collect()
 }
 
 fn bin_index(timestamp: f64, start: f64, width: f64, max_bins: usize) -> i64 {
@@ -475,24 +568,9 @@ fn ulp(value: f64) -> f64 {
 mod tests {
     use super::*;
 
-    fn temp_db() -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "canflow-store-{}-{}.sqlite",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_file(&path);
-        path
-    }
-
     #[test]
     fn wal_samples_nearest_and_minmax_bins() {
-        let path = temp_db();
-        let mut store = SampleStore::open(&path).unwrap();
-        assert_eq!(store.journal_mode().unwrap().to_lowercase(), "wal");
+        let store = SampleStore::new();
         let rows = vec![
             ("Speed".into(), 0.0, 1.0),
             ("Speed".into(), 0.0, 1.0),
@@ -534,6 +612,24 @@ mod tests {
         let edges = store.viewport_edges("Speed", 0.1, 0.3).unwrap();
         assert_eq!(edges.len(), 2);
         assert!((edges[0].0 - 0.1).abs() < 1e-9);
-        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn cloned_store_shares_writes_across_threads() {
+        let store = SampleStore::new();
+        let writer = store.clone();
+        let handle = std::thread::spawn(move || {
+            writer
+                .write_samples(&[("Speed".into(), 1.0, 4.0)])
+                .unwrap();
+            writer.configure_overview(0.0, 10.0).unwrap();
+        });
+        handle.join().unwrap();
+        let nearest = store
+            .nearest_sample("Speed", 1.0, 0.0, 2.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(nearest, (1.0, 4.0));
+        assert_eq!(store.overview_extent("Speed").unwrap(), Some((4.0, 4.0)));
     }
 }

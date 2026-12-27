@@ -8,8 +8,6 @@ pub enum Error {
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
-    Sql(#[from] rusqlite::Error),
-    #[error(transparent)]
     Json(#[from] serde_json::Error),
 }
 
