@@ -388,6 +388,9 @@ pub struct FrameTrack {
     pub color: Hsla,
     pub y_domain: (f64, f64),
     pub show_x_axis: bool,
+    /// Index of this track among every visible row, including rows without marks.
+    pub row: usize,
+    pub row_count: usize,
 }
 
 pub fn frame_overlay(view: TimeRange, tracks: Vec<FrameTrack>) -> impl gpui_kit::IntoElement {
@@ -401,6 +404,25 @@ pub fn frame_overlay(view: TimeRange, tracks: Vec<FrameTrack>) -> impl gpui_kit:
     .size_full()
 }
 
+/// Place one visible row inside the stacked plot. Rows without frame marks still
+/// occupy a slot, so a marked signal keeps its own band.
+fn frame_row_bounds(
+    stack: Bounds<gpui_kit::Pixels>,
+    row: usize,
+    row_count: usize,
+) -> Bounds<gpui_kit::Pixels> {
+    let row_count = row_count.max(1);
+    let row = row.min(row_count - 1);
+    let row_height = stack.size.height / row_count as f32;
+    Bounds {
+        origin: point(
+            stack.origin.x,
+            stack.origin.y + row_height * row as f32,
+        ),
+        size: size(stack.size.width, row_height),
+    }
+}
+
 fn paint_frame_tracks(
     bounds: Bounds<gpui_kit::Pixels>,
     window: &mut Window,
@@ -410,15 +432,8 @@ fn paint_frame_tracks(
     if tracks.is_empty() || view.span() <= 0.0 {
         return;
     }
-    let row_height = bounds.size.height / tracks.len() as f32;
-    for (index, track) in tracks.iter().enumerate() {
-        let row = Bounds {
-            origin: point(
-                bounds.origin.x,
-                bounds.origin.y + row_height * index as f32,
-            ),
-            size: size(bounds.size.width, row_height),
-        };
+    for track in tracks {
+        let row = frame_row_bounds(bounds, track.row, track.row_count);
         paint_frames(
             row,
             window,
@@ -567,14 +582,30 @@ fn paint_cursor(
 mod tests {
     use super::hover_reading;
 
-    use super::frames_are_separable;
+    use super::{frame_row_bounds, frames_are_separable};
     use canflow_core::waveform::{Sample, TimeRange};
+    use gpui_kit::{point, px, size, Bounds};
 
     #[test]
     fn hover_reading_formats_a_value_or_a_gap() {
         assert_eq!(hover_reading(Some(2.0), "null"), "2.00 null");
         assert_eq!(hover_reading(Some(4.5), ""), "4.50");
         assert_eq!(hover_reading(None, "null"), "空档");
+    }
+
+    #[test]
+    fn frame_marks_use_the_visible_row_even_when_another_row_has_none() {
+        // A marked row keeps its own slot when a neighboring visible row is too dense to mark.
+        let stack = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(400.0), px(200.0)),
+        };
+        let top = frame_row_bounds(stack, 0, 2);
+        let bottom = frame_row_bounds(stack, 1, 2);
+        assert_eq!(top.origin.y, px(0.0));
+        assert_eq!(top.size.height, px(100.0));
+        assert_eq!(bottom.origin.y, px(100.0));
+        assert_eq!(bottom.size.height, px(100.0));
     }
 
     #[test]

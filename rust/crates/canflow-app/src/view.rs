@@ -1360,7 +1360,8 @@ impl AnalysisWindow {
                     .child("勾选左侧信号以显示轨道"),
             );
         }
-        let last = visible.len() - 1;
+        let row_count = visible.len();
+        let last = row_count - 1;
         let hover = self.hover_book(cx);
         let plot_width = (width - AXIS_WIDTH - RIGHT_GUTTER).max(32.0);
         let mut frame_tracks = Vec::new();
@@ -1375,13 +1376,15 @@ impl AnalysisWindow {
                 && tracks::frames_are_separable(samples, view, plot_width);
             if mark {
                 let (low, high) =
-                    waveform::axis_span_with_bands(samples, &gaps, view, &[]);
+                    waveform::axis_span_with_bands(samples, &gaps, view, &bands);
                 frame_tracks.push(tracks::FrameTrack {
                     samples: samples.to_vec(),
                     gaps: gaps.clone(),
                     color: series_color(index, cx),
                     y_domain: (low, high),
                     show_x_axis: row == last,
+                    row,
+                    row_count,
                 });
             }
             stack = stack.child(div().flex_1().min_h(px(72.0)).child(tracks::track_row(
