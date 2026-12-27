@@ -64,6 +64,12 @@ impl Workspace {
         self.active = (self.active + 1) % self.windows.len();
     }
 
+    pub fn select(&mut self, index: usize) {
+        if index < self.windows.len() {
+            self.active = index;
+        }
+    }
+
     pub fn active(&self) -> WindowId {
         self.windows[self.active]
     }
@@ -110,5 +116,9 @@ mod tests {
         workspace.cycle();
         assert_eq!(workspace.active(), second);
         assert_eq!(workspace.active_index(), 1);
+        workspace.select(0);
+        assert_eq!(workspace.active(), first);
+        workspace.select(9);
+        assert_eq!(workspace.active(), first);
     }
 }

@@ -11,6 +11,7 @@ mod editors;
 mod launch;
 mod tracks;
 mod view;
+mod workspace;
 
 fn main() {
     let launch = match launch::parse(std::env::args().skip(1)) {
@@ -23,7 +24,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    view::run(launch);
+    workspace::run(launch);
 }
 
 fn report(message: &str) {
