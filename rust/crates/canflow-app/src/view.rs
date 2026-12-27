@@ -12,14 +12,14 @@ use canflow_core::session::WindowId;
 use canflow_core::timeutil::format_playhead;
 use canflow_core::waveform::{self, Gap, Sample, StoredBand, TimeRange};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     switch::Switch,
     tag::Tag,
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, ThemeMode,
-    WindowExt as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, ThemeMode, WindowExt as _,
 };
 use gpui_kit::{
     canvas, div, prelude::*, px, App, Bounds, Context, Entity, FocusHandle, InteractiveElement,
@@ -27,7 +27,7 @@ use gpui_kit::{
     ParentElement, Pixels, Point, Render, ScrollEvent, Styled, Subscription, Window,
 };
 
-use crate::capture::{Band, CaptureSession};
+use crate::capture::{Band, CaptureSession, ImportEvent};
 use crate::chrome;
 use crate::launch::Launch;
 use crate::tracks::{self, series_color, TimeLabels, AXIS_WIDTH, RIGHT_GUTTER};
@@ -143,7 +143,7 @@ impl AnalysisWindow {
             self.note_result(result);
         }
         if !launch.blf.is_empty() {
-            let result = self.session.set_blf(launch.blf);
+            let result = self.session.begin_blf_import(launch.blf);
             self.note_result(result);
         }
         self.adopt_plan();
@@ -187,6 +187,10 @@ impl AnalysisWindow {
 
     pub(crate) fn decoding(&self) -> bool {
         self.session.is_running()
+    }
+
+    pub(crate) fn importing(&self) -> bool {
+        self.session.importing()
     }
 
     pub(crate) fn playhead_reading(&self) -> Option<f64> {
@@ -620,9 +624,8 @@ impl AnalysisWindow {
         else {
             return;
         };
-        let result = self.session.set_blf(files);
+        let result = self.session.begin_blf_import(files);
         self.note_result(result);
-        self.adopt_plan();
     }
 
     pub(crate) fn pick_project(&mut self) {
@@ -670,6 +673,9 @@ impl AnalysisWindow {
     }
 
     pub(crate) fn current_step(&self) -> String {
+        if self.session.importing() {
+            return "导入中".into();
+        }
         if !self.using_capture() {
             return "等待导入".into();
         }
@@ -687,7 +693,9 @@ impl AnalysisWindow {
     }
 
     pub(crate) fn decode_progress(&self) -> String {
-        if (self.session.is_running() || self.session.needs_reimport())
+        if self.session.importing() && !self.session.note.is_empty() {
+            self.session.note.clone()
+        } else if (self.session.is_running() || self.session.needs_reimport())
             && !self.session.note.is_empty()
         {
             self.session.note.clone()
@@ -766,6 +774,29 @@ fn ensure_suffix(path: std::path::PathBuf, suffix: &str) -> std::path::PathBuf {
 impl Render for AnalysisWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let playing = matches!(self.playback.transport, Transport::Playing { .. });
+        match self.session.poll_import() {
+            ImportEvent::Loaded => {
+                self.note_result(Ok(()));
+                self.adopt_plan();
+                cx.notify();
+            }
+            ImportEvent::Failed(error) => {
+                self.status = error;
+                cx.notify();
+            }
+            ImportEvent::Cancelled => {
+                if !self.session.note.is_empty() {
+                    self.status = self.session.note.clone();
+                }
+                cx.notify();
+            }
+            ImportEvent::Running => {
+                if !self.session.note.is_empty() {
+                    self.status = self.session.note.clone();
+                }
+            }
+            ImportEvent::Idle => {}
+        }
         if self.session.poll() {
             self.session.invalidate();
             if self.session.plan.is_some()
@@ -783,7 +814,7 @@ impl Render for AnalysisWindow {
         if self.using_capture() {
             self.session.refresh(self.view);
         }
-        if playing || self.session.is_running() {
+        if playing || self.session.is_running() || self.session.importing() {
             if playing {
                 let now = Instant::now();
                 let dt = now.duration_since(self.last_tick).as_secs_f64().min(0.1);
@@ -809,7 +840,11 @@ impl Render for AnalysisWindow {
                 .gap(px(10.0))
                 .p(px(20.0))
                 .text_color(cx.theme().muted_foreground)
-                .child("导入 BLF 后，再为通道指定 DBC，然后添加信号。")
+                .child(if self.session.importing() {
+                    "正在后台读取 BLF，窗口可继续操作。"
+                } else {
+                    "导入 BLF 后，再为通道指定 DBC，然后添加信号。"
+                })
                 .child(
                     Button::new(("empty-import-blf", self.window_id))
                         .primary()
@@ -905,6 +940,9 @@ impl Render for AnalysisWindow {
                 }),
             )
             .child(self.analysis_header(cx))
+            .when(self.session.importing(), |this| {
+                this.child(self.import_bar(cx))
+            })
             .child(body)
             .when(self.show_display, |this| this.child(self.display_panel(cx)))
             .when(self.show_files, |this| this.child(self.files_panel(cx)))
@@ -913,8 +951,55 @@ impl Render for AnalysisWindow {
 }
 
 impl AnalysisWindow {
+    fn import_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let progress = self.session.import_progress().unwrap_or_default();
+        let percent = progress.percent();
+        let indeterminate = progress.bytes_total == 0;
+        let label = if self.session.note.is_empty() {
+            "正在导入 BLF".to_string()
+        } else {
+            self.session.note.clone()
+        };
+        div()
+            .px(px(12.0))
+            .py(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(div().text_size(px(12.0)).child(label))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if indeterminate {
+                                "读取中".into()
+                            } else {
+                                format!("{percent:.0}%")
+                            }),
+                    ),
+            )
+            .child(
+                Progress::new(("blf-import-progress", self.window_id))
+                    .value(percent)
+                    .loading(indeterminate)
+                    .small()
+                    .accessibility_label("BLF 导入进度"),
+            )
+    }
+
     fn analysis_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tag = if !self.using_capture() {
+        let tag = if self.session.importing() {
+            Tag::info().small().child("导入中")
+        } else if !self.using_capture() {
             Tag::secondary().small().child("等待导入")
         } else if matches!(self.playback.transport, Transport::Playing { .. }) {
             Tag::info().small().child("回放中")
@@ -930,15 +1015,11 @@ impl AnalysisWindow {
             .bg(cx.theme().title_bar)
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .child(if self.active {
-                        format!("分析窗口 {} · 当前", self.window_id)
-                    } else {
-                        format!("分析窗口 {}", self.window_id)
-                    }),
-            )
+            .child(div().text_size(px(13.0)).child(if self.active {
+                format!("分析窗口 {} · 当前", self.window_id)
+            } else {
+                format!("分析窗口 {}", self.window_id)
+            }))
             .child(tag)
             .child(
                 div()
@@ -1099,19 +1180,24 @@ impl AnalysisWindow {
                             })),
                     )
                     .child(
-                        div().flex_1().flex().flex_col().child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(div().w(px(8.0)).h(px(8.0)).rounded(px(2.0)).bg(color))
-                                .child(name),
-                        ).child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(theme.muted_foreground)
-                                .child(meta),
-                        ),
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(div().w(px(8.0)).h(px(8.0)).rounded(px(2.0)).bg(color))
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.muted_foreground)
+                                    .child(meta),
+                            ),
                     )
                     .child(div().w(px(72.0)).text_color(theme.foreground).child(text)),
             );
