@@ -3,13 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use canflow_core::blf::RecordedFrame;
 use canflow_core::dbc::{message_match_label, saved_fingerprint_accepts, DatabaseSet};
 use canflow_core::decode::{DecodeJob, DecodeRequest};
 use canflow_core::project::{
     self, dbc_reference_for, resolve_dbc, DbcReference, ProjectDocument, SignalGroup,
     SignalReference,
 };
-use canflow_core::replay::ReplayPlan;
+use canflow_core::replay::{ImportJob, ImportProgress, LoadedCapture, ReplayPlan};
 use canflow_core::signal::SignalKey;
 use canflow_core::store::{PlotPoint, SampleStore};
 use canflow_core::waveform::{Gap, Sample, TimeRange};
@@ -48,8 +49,11 @@ pub struct CaptureSession {
     pub project_path: Option<PathBuf>,
     project: ProjectDocument,
     pub plan: Option<ReplayPlan>,
+    /// Signatures, plan, and frames from the last successful import.
+    loaded: Option<LoadedCapture>,
     store: SampleStore,
     job: Option<DecodeJob>,
+    import_job: Option<ImportJob>,
     pub note: String,
     cached_view: Option<TimeRange>,
     cached_samples: u64,
@@ -68,8 +72,10 @@ impl CaptureSession {
             project_path: None,
             project: ProjectDocument::empty(),
             plan: None,
+            loaded: None,
             store: SampleStore::new(),
             job: None,
+            import_job: None,
             note: String::new(),
             cached_view: None,
             cached_samples: u64::MAX,
@@ -80,6 +86,11 @@ impl CaptureSession {
 
     pub fn has_blf(&self) -> bool {
         !self.blf.is_empty()
+    }
+
+    /// Imported files are still selected, but the in-memory frames were dropped.
+    pub fn needs_reimport(&self) -> bool {
+        self.has_blf() && self.loaded.is_none()
     }
 
     pub fn active_keys(&self) -> Vec<SignalKey> {
@@ -117,16 +128,99 @@ impl CaptureSession {
         self.plan.as_ref().and_then(|plan| plan.domain())
     }
 
+    /// Synchronous import used by tests. The window uses [`Self::begin_blf_import`].
+    #[cfg(test)]
     pub fn set_blf(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
         if paths.is_empty() {
             return Err("请选择至少一个 BLF 文件".into());
         }
-        let plan = canflow_core::replay::prepare_sequence(&paths).map_err(|err| err.to_string())?;
-        self.blf = plan.files.iter().map(|file| file.path.clone()).collect();
-        self.plan = Some(plan);
+        self.cancel_import();
+        let loaded = canflow_core::replay::load_sequence(&paths).map_err(|err| err.to_string())?;
+        self.attach_loaded(loaded);
+        Ok(())
+    }
+
+    /// Start reading BLF files on a background thread. The previous capture stays
+    /// until this import succeeds.
+    pub fn begin_blf_import(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+        if paths.is_empty() {
+            return Err("请选择至少一个 BLF 文件".into());
+        }
+        self.cancel_import();
+        self.import_job = Some(ImportJob::spawn(paths));
+        self.note = "正在导入 BLF".into();
+        Ok(())
+    }
+
+    pub fn importing(&self) -> bool {
+        self.import_job.is_some()
+    }
+
+    pub fn import_progress(&self) -> Option<ImportProgress> {
+        self.import_job.as_ref().map(ImportJob::progress)
+    }
+
+    pub fn cancel_import(&mut self) {
+        if let Some(job) = self.import_job.take() {
+            job.detach();
+        }
+    }
+
+    /// Poll the import thread and attach frames when the worker finishes.
+    pub fn poll_import(&mut self) -> ImportEvent {
+        let Some(job) = self.import_job.as_ref() else {
+            return ImportEvent::Idle;
+        };
+        let progress = job.progress();
+        if !progress.done {
+            self.note = import_note(&progress);
+            return ImportEvent::Running;
+        }
+        let Some(result) = job.take_result() else {
+            return ImportEvent::Running;
+        };
+        self.import_job = None;
+        match result {
+            Ok(loaded) => {
+                self.attach_loaded(loaded);
+                ImportEvent::Loaded
+            }
+            Err(err) if canflow_core::blf::is_import_cancelled(&err) => {
+                self.note = "导入已取消".into();
+                ImportEvent::Cancelled
+            }
+            Err(err) => {
+                self.note = err.to_string();
+                ImportEvent::Failed(err.to_string())
+            }
+        }
+    }
+
+    fn attach_loaded(&mut self, loaded: LoadedCapture) {
+        if let Some(job) = self.job.take() {
+            job.detach();
+        }
+        self.blf = loaded
+            .plan
+            .files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect();
+        self.plan = Some(loaded.plan.clone());
+        self.loaded = Some(loaded);
         self.note = format!("已载入 {} 个 BLF", self.blf.len());
         self.restart_decode();
-        Ok(())
+    }
+
+    /// Frames for the raw-message panel, taken from the window cache.
+    pub fn recent_frames(&mut self, limit: usize) -> Vec<RecordedFrame> {
+        if self.drop_stale_cache() {
+            return Vec::new();
+        }
+        self.loaded
+            .as_ref()
+            .map(|loaded| loaded.frame_tail(limit))
+            .unwrap_or_default()
     }
 
     pub fn set_dbc(&mut self, channel: u16, path: &Path) -> Result<(), String> {
@@ -399,6 +493,9 @@ impl CaptureSession {
 
     /// Poll the decode thread. Returns true when the chart cache should refresh.
     pub fn poll(&mut self) -> bool {
+        if self.drop_stale_cache() {
+            return true;
+        }
         let Some(job) = &self.job else {
             return false;
         };
@@ -451,6 +548,11 @@ impl CaptureSession {
             && generation == self.cached_samples
             && !self.series.is_empty()
         {
+            return;
+        }
+        if self.needs_reimport() {
+            self.series.clear();
+            self.overview.clear();
             return;
         }
         let keys = self.active_keys();
@@ -531,6 +633,9 @@ impl CaptureSession {
         }
         self.cached_view = None;
         self.store = SampleStore::new();
+        if self.drop_stale_cache() {
+            return;
+        }
         let Some(databases) = self.databases.clone() else {
             return;
         };
@@ -538,13 +643,40 @@ impl CaptureSession {
         if self.blf.is_empty() || signals.is_empty() {
             return;
         }
+        let Some(loaded) = self.loaded.as_ref() else {
+            self.note = "请重新导入 BLF".into();
+            return;
+        };
         self.job = Some(DecodeJob::spawn(DecodeRequest {
             blf: self.blf.clone(),
             databases,
             signals,
             store: self.store.clone(),
+            plan: loaded.plan.clone(),
+            frames: loaded.frames_by_file(),
         }));
         self.cached_samples = 0;
+    }
+
+    /// Drop cached frames when the imported file signature no longer matches.
+    fn drop_stale_cache(&mut self) -> bool {
+        let Some(loaded) = self.loaded.as_ref() else {
+            return false;
+        };
+        if loaded.still_current() {
+            return false;
+        }
+        if let Some(job) = self.job.take() {
+            job.detach();
+        }
+        self.loaded = None;
+        self.store = SampleStore::new();
+        self.series.clear();
+        self.overview.clear();
+        self.cached_view = None;
+        self.cached_samples = u64::MAX;
+        self.note = "BLF 已变化，请重新导入".into();
+        true
     }
 
     fn mapping_refs(&self, project_path: &Path) -> Result<Vec<DbcReference>, String> {
@@ -589,7 +721,51 @@ impl CaptureSession {
 
 impl Drop for CaptureSession {
     fn drop(&mut self) {
+        self.cancel_import();
         self.job.take();
+        self.loaded.take();
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportEvent {
+    Idle,
+    Running,
+    Loaded,
+    Failed(String),
+    Cancelled,
+}
+
+fn import_note(progress: &ImportProgress) -> String {
+    let name = progress
+        .current
+        .as_ref()
+        .and_then(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "BLF".into());
+    if progress.bytes_total == 0 {
+        format!(
+            "正在导入 {name} · {}/{}",
+            progress
+                .files_done
+                .saturating_add(1)
+                .min(progress.files_total.max(1)),
+            progress.files_total.max(1)
+        )
+    } else {
+        let current_index = if progress.current.is_some() {
+            progress
+                .files_done
+                .saturating_add(1)
+                .min(progress.files_total.max(1))
+        } else {
+            progress.files_done.min(progress.files_total.max(1))
+        };
+        format!(
+            "正在导入 {name} · {:.0}% · {current_index}/{}",
+            progress.percent(),
+            progress.files_total.max(1)
+        )
     }
 }
 
@@ -610,4 +786,127 @@ fn bands_from(points: &[PlotPoint], end: f64) -> Vec<Band> {
         }
     }
     bands
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canflow_core::blf::{write_log_file, FrameDraft};
+    use canflow_core::timeutil::CivilTime;
+
+    fn stamp() -> CivilTime {
+        CivilTime {
+            year: 2026,
+            month: 11,
+            day: 9,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            millis: 0,
+        }
+    }
+
+    fn write_one(path: &Path, id: u32, data: Vec<u8>) {
+        write_log_file(
+            path,
+            stamp(),
+            &[FrameDraft {
+                offset_ns: 1_000_000_000,
+                channel: 0,
+                id,
+                extended: false,
+                fd: false,
+                remote: false,
+                data,
+            }],
+            false,
+            None,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn import_keeps_frames_and_drops_them_when_the_file_changes() {
+        let dir = std::env::temp_dir().join(format!("canflow-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("one.blf");
+        write_one(&path, 0x10, vec![1, 2, 3, 4]);
+
+        let mut session = CaptureSession::new();
+        session.set_blf(vec![path.clone()]).unwrap();
+        assert!(!session.needs_reimport());
+        assert_eq!(session.recent_frames(10).len(), 1);
+        assert_eq!(session.recent_frames(10)[0].id, 0x10);
+
+        let replacement = dir.join("two.blf");
+        write_one(&replacement, 0x20, vec![9]);
+        session.set_blf(vec![replacement.clone()]).unwrap();
+        assert_eq!(session.recent_frames(10)[0].id, 0x20);
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_one(&replacement, 0x20, vec![8, 8]);
+        assert!(session.recent_frames(10).is_empty());
+        assert!(session.needs_reimport());
+        assert!(session.note.contains("重新导入"));
+
+        drop(session);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn wait_for_import(session: &mut CaptureSession) -> ImportEvent {
+        for _ in 0..400 {
+            match session.poll_import() {
+                ImportEvent::Running | ImportEvent::Idle if session.importing() => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                event => return event,
+            }
+        }
+        panic!("import did not finish");
+    }
+
+    #[test]
+    fn background_import_attaches_frames_and_a_second_import_cancels_the_first() {
+        let dir = std::env::temp_dir().join(format!("canflow-bg-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.blf");
+        let second = dir.join("second.blf");
+        write_one(&first, 0x11, vec![1]);
+        write_one(&second, 0x22, vec![2]);
+
+        let mut session = CaptureSession::new();
+        session.begin_blf_import(vec![first.clone()]).unwrap();
+        assert!(session.importing());
+        assert_eq!(wait_for_import(&mut session), ImportEvent::Loaded);
+        assert_eq!(session.recent_frames(10)[0].id, 0x11);
+
+        session.begin_blf_import(vec![second.clone()]).unwrap();
+        session.begin_blf_import(vec![first.clone()]).unwrap();
+        assert_eq!(wait_for_import(&mut session), ImportEvent::Loaded);
+        assert_eq!(session.recent_frames(10)[0].id, 0x11);
+
+        let bulky = dir.join("bulky.blf");
+        let drafts: Vec<_> = (0..8_000)
+            .map(|index| FrameDraft {
+                offset_ns: (index + 1) * 1_000_000,
+                channel: 0,
+                id: 0x33,
+                extended: false,
+                fd: false,
+                remote: false,
+                data: vec![3; 8],
+            })
+            .collect();
+        write_log_file(&bulky, stamp(), &drafts, false, Some(80)).unwrap();
+        session.begin_blf_import(vec![bulky]).unwrap();
+        session.cancel_import();
+        assert!(!session.importing());
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_eq!(session.recent_frames(10)[0].id, 0x11);
+
+        drop(session);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

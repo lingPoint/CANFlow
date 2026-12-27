@@ -2,10 +2,18 @@
 //!
 //! Files play in capture-time order. Overlapping ranges are rejected. Gaps stay
 //! on the timeline. Nothing here writes a merged BLF.
+//!
+//! [`load_sequence`] is the import path: each file is read once, then the plan
+//! is built from those frames. [`prepare_sequence`] stays as a convenience that
+//! returns only the plan. [`ImportJob`] runs that same path on a background
+//! thread and publishes bytes-read progress.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
-use crate::blf::{self, RecordedFrame};
+use crate::blf::{self, FileSignature, RecordedFrame};
 use crate::error::{Error, Result};
 use crate::signal::SignalKey;
 use crate::waveform::TimeRange;
@@ -267,25 +275,336 @@ pub fn inspect_file(path: &Path) -> Result<CaptureFile> {
     inspect_frames(path, &frames)
 }
 
-pub fn prepare_sequence(paths: &[PathBuf]) -> Result<ReplayPlan> {
-    let mut seen = Vec::new();
-    let mut files = Vec::new();
-    let mut silence = Vec::new();
-    for path in paths {
-        let identity = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-        if seen.iter().any(|have: &PathBuf| have == &identity) {
-            continue;
+/// One imported file held for the analysis window.
+#[derive(Clone, Debug)]
+pub struct LoadedFile {
+    pub path: PathBuf,
+    pub signature: FileSignature,
+    pub frames: Arc<Vec<RecordedFrame>>,
+}
+
+/// File signatures, replay plan, and frames from one sequential import.
+#[derive(Clone, Debug)]
+pub struct LoadedCapture {
+    /// Same order as [`ReplayPlan::files`].
+    pub files: Vec<LoadedFile>,
+    pub plan: ReplayPlan,
+}
+
+impl LoadedCapture {
+    /// True while every source file still matches the imported signature.
+    pub fn still_current(&self) -> bool {
+        self.files
+            .iter()
+            .all(|file| blf::signature_still_current(&file.path, file.signature))
+    }
+
+    /// Last `limit` frames across the imported files, then sorted by timestamp.
+    ///
+    /// Matches [`blf::read_frame_tail`] without opening the BLF again. Only the
+    /// tail itself is cloned, so a large capture does not walk every frame.
+    pub fn frame_tail(&self, limit: usize) -> Vec<RecordedFrame> {
+        if limit == 0 {
+            return Vec::new();
         }
-        seen.push(identity.clone());
-        let frames = blf::read_frames(&identity)?;
-        silence.extend(gaps_in_frames(&identity, &frames));
-        files.push(inspect_frames(&identity, &frames)?);
+        let mut remaining = limit;
+        let mut slices = Vec::new();
+        for file in self.files.iter().rev() {
+            if remaining == 0 {
+                break;
+            }
+            let take = remaining.min(file.frames.len());
+            if take == 0 {
+                continue;
+            }
+            slices.push(&file.frames[file.frames.len() - take..]);
+            remaining -= take;
+        }
+        slices.reverse();
+        let mut frames: Vec<RecordedFrame> = slices.into_iter().flatten().cloned().collect();
+        frames.sort_by(|left, right| left.timestamp.total_cmp(&right.timestamp));
+        frames
+    }
+
+    pub fn frames_by_file(&self) -> Vec<Arc<Vec<RecordedFrame>>> {
+        self.files
+            .iter()
+            .map(|file| Arc::clone(&file.frames))
+            .collect()
+    }
+}
+
+/// Bytes and file counts for one in-flight import.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ImportProgress {
+    pub bytes_read: u64,
+    pub bytes_total: u64,
+    pub files_done: usize,
+    pub files_total: usize,
+    pub current: Option<PathBuf>,
+    pub done: bool,
+    pub cancelled: bool,
+}
+
+impl ImportProgress {
+    /// Share of selected BLF bytes already read, 0–100.
+    pub fn percent(&self) -> f32 {
+        if self.bytes_total == 0 {
+            if self.done && !self.cancelled {
+                100.0
+            } else {
+                0.0
+            }
+        } else {
+            ((self.bytes_read as f64 / self.bytes_total as f64) * 100.0).clamp(0.0, 100.0) as f32
+        }
+    }
+}
+
+/// Read each BLF once and build the replay plan from those frames.
+pub fn load_sequence(paths: &[PathBuf]) -> Result<LoadedCapture> {
+    load_sequence_with(paths, &ImportMeter::new())
+}
+
+/// Live counters shared by the import worker and the UI poll.
+pub struct ImportMeter {
+    stop: AtomicBool,
+    completed_bytes: AtomicU64,
+    file_bytes: AtomicU64,
+    bytes_total: AtomicU64,
+    files_done: AtomicUsize,
+    files_total: AtomicUsize,
+    current: Mutex<Option<PathBuf>>,
+    done: AtomicBool,
+    cancelled: AtomicBool,
+}
+
+impl ImportMeter {
+    pub fn new() -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            completed_bytes: AtomicU64::new(0),
+            file_bytes: AtomicU64::new(0),
+            bytes_total: AtomicU64::new(0),
+            files_done: AtomicUsize::new(0),
+            files_total: AtomicUsize::new(0),
+            current: Mutex::new(None),
+            done: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> ImportProgress {
+        let completed = self.completed_bytes.load(Ordering::Relaxed);
+        let current_file = self.file_bytes.load(Ordering::Relaxed);
+        ImportProgress {
+            bytes_read: completed.saturating_add(current_file),
+            bytes_total: self.bytes_total.load(Ordering::Relaxed),
+            files_done: self.files_done.load(Ordering::Relaxed),
+            files_total: self.files_total.load(Ordering::Relaxed),
+            current: self.current.lock().ok().and_then(|slot| slot.clone()),
+            done: self.done.load(Ordering::Relaxed),
+            cancelled: self.cancelled.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl Default for ImportMeter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Same import as [`load_sequence`], publishing byte progress on `meter`.
+///
+/// Progress is the number of bytes pulled from the selected BLF files over the
+/// sum of those file sizes. Duplicate paths are counted once. Setting the
+/// meter stop flag cancels the read.
+pub fn load_sequence_with(paths: &[PathBuf], meter: &ImportMeter) -> Result<LoadedCapture> {
+    let identities = unique_identities(paths);
+    let mut sizes = Vec::with_capacity(identities.len());
+    let mut bytes_total = 0_u64;
+    for path in &identities {
+        if meter.stop.load(Ordering::Relaxed) {
+            meter.cancelled.store(true, Ordering::Relaxed);
+            return Err(blf::import_cancelled());
+        }
+        let len = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        bytes_total = bytes_total.saturating_add(len);
+        sizes.push(len);
+    }
+    meter.bytes_total.store(bytes_total, Ordering::Relaxed);
+    meter.files_total.store(identities.len(), Ordering::Relaxed);
+
+    let mut files = Vec::new();
+    let mut loaded = Vec::new();
+    let mut silence = Vec::new();
+    let mut completed_bytes = 0_u64;
+    for (index, identity) in identities.iter().enumerate() {
+        if meter.stop.load(Ordering::Relaxed) {
+            meter.cancelled.store(true, Ordering::Relaxed);
+            return Err(blf::import_cancelled());
+        }
+        if let Ok(mut slot) = meter.current.lock() {
+            *slot = Some(identity.clone());
+        }
+        meter.files_done.store(index, Ordering::Relaxed);
+        meter
+            .completed_bytes
+            .store(completed_bytes, Ordering::Relaxed);
+        meter.file_bytes.store(0, Ordering::Relaxed);
+
+        let signed =
+            match blf::read_signed_frames_controlled(identity, &meter.stop, &meter.file_bytes) {
+                Ok(signed) => signed,
+                Err(err) => {
+                    if blf::is_import_cancelled(&err) {
+                        meter.cancelled.store(true, Ordering::Relaxed);
+                    }
+                    return Err(err);
+                }
+            };
+        let counted = if sizes[index] == 0 {
+            meter.file_bytes.load(Ordering::Relaxed)
+        } else {
+            sizes[index]
+        };
+        completed_bytes = completed_bytes.saturating_add(counted);
+        meter
+            .completed_bytes
+            .store(completed_bytes, Ordering::Relaxed);
+        meter.file_bytes.store(0, Ordering::Relaxed);
+        meter.files_done.store(index + 1, Ordering::Relaxed);
+
+        if meter.stop.load(Ordering::Relaxed) {
+            meter.cancelled.store(true, Ordering::Relaxed);
+            return Err(blf::import_cancelled());
+        }
+        silence.extend(gaps_in_frames(identity, &signed.frames));
+        files.push(inspect_frames(identity, &signed.frames)?);
+        loaded.push(LoadedFile {
+            path: identity.clone(),
+            signature: signed.signature,
+            frames: Arc::new(signed.frames),
+        });
+    }
+    if meter.stop.load(Ordering::Relaxed) {
+        meter.cancelled.store(true, Ordering::Relaxed);
+        return Err(blf::import_cancelled());
     }
     let mut plan = plan_replays(files)?;
     plan.gaps.extend(silence);
     plan.gaps
         .sort_by(|left, right| left.start.total_cmp(&right.start));
-    Ok(plan)
+    let mut ordered = Vec::with_capacity(plan.files.len());
+    for capture in &plan.files {
+        let index = loaded
+            .iter()
+            .position(|file| file.path == capture.path)
+            .ok_or_else(|| Error::message("回放计划与已读文件不一致"))?;
+        ordered.push(loaded.remove(index));
+    }
+    meter
+        .completed_bytes
+        .store(bytes_total.max(completed_bytes), Ordering::Relaxed);
+    meter.file_bytes.store(0, Ordering::Relaxed);
+    meter.files_done.store(identities.len(), Ordering::Relaxed);
+    if let Ok(mut slot) = meter.current.lock() {
+        *slot = None;
+    }
+    meter.done.store(true, Ordering::Relaxed);
+    Ok(LoadedCapture {
+        files: ordered,
+        plan,
+    })
+}
+
+fn unique_identities(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut seen = Vec::new();
+    for path in paths {
+        let identity = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        if seen.iter().any(|have: &PathBuf| have == &identity) {
+            continue;
+        }
+        seen.push(identity);
+    }
+    seen
+}
+
+/// Background import. Dropping the job asks it to stop without joining.
+pub struct ImportJob {
+    meter: Arc<ImportMeter>,
+    result: Arc<Mutex<Option<Result<LoadedCapture>>>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl ImportJob {
+    pub fn spawn(paths: Vec<PathBuf>) -> Self {
+        let meter = Arc::new(ImportMeter::new());
+        let result = Arc::new(Mutex::new(None));
+        let meter_flag = Arc::clone(&meter);
+        let result_flag = Arc::clone(&result);
+        let join = thread::spawn(move || {
+            let outcome = load_sequence_with(&paths, &meter_flag);
+            if outcome.is_err() {
+                meter_flag.done.store(true, Ordering::Relaxed);
+                if matches!(&outcome, Err(err) if blf::is_import_cancelled(err))
+                    || meter_flag.stop.load(Ordering::Relaxed)
+                {
+                    meter_flag.cancelled.store(true, Ordering::Relaxed);
+                }
+            }
+            if let Ok(mut slot) = result_flag.lock() {
+                *slot = Some(outcome);
+            }
+        });
+        Self {
+            meter,
+            result,
+            join: Some(join),
+        }
+    }
+
+    pub fn request_stop(&self) {
+        self.meter.request_stop();
+    }
+
+    /// Stop the worker and join it off the caller thread.
+    pub fn detach(mut self) {
+        self.request_stop();
+        if let Some(handle) = self.join.take() {
+            thread::spawn(move || {
+                let _ = handle.join();
+            });
+        }
+    }
+
+    pub fn progress(&self) -> ImportProgress {
+        self.meter.snapshot()
+    }
+
+    pub fn take_result(&self) -> Option<Result<LoadedCapture>> {
+        self.result.lock().ok().and_then(|mut slot| slot.take())
+    }
+}
+
+impl Drop for ImportJob {
+    fn drop(&mut self) {
+        self.request_stop();
+        if let Some(handle) = self.join.take() {
+            thread::spawn(move || {
+                let _ = handle.join();
+            });
+        }
+    }
+}
+
+pub fn prepare_sequence(paths: &[PathBuf]) -> Result<ReplayPlan> {
+    Ok(load_sequence(paths)?.plan)
 }
 
 /// A capture is silent when consecutive frames jump farther than the bus cadence.
@@ -442,5 +761,144 @@ mod tests {
         assert!(second.signals.is_empty());
         playback.stop();
         assert_eq!(playback.transport, Transport::Stopped);
+    }
+
+    #[test]
+    fn load_sequence_orders_frames_with_the_plan() {
+        let dir = std::env::temp_dir().join(format!("canflow-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let early = dir.join("early.blf");
+        let late = dir.join("late.blf");
+        let stamp = crate::timeutil::CivilTime {
+            year: 2026,
+            month: 11,
+            day: 9,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            millis: 0,
+        };
+        crate::blf::write_log_file(
+            &early,
+            stamp,
+            &[crate::blf::FrameDraft {
+                offset_ns: 0,
+                channel: 0,
+                id: 1,
+                extended: false,
+                fd: false,
+                remote: false,
+                data: vec![1],
+            }],
+            false,
+            None,
+        )
+        .unwrap();
+        crate::blf::write_log_file(
+            &late,
+            stamp,
+            &[crate::blf::FrameDraft {
+                offset_ns: 10_000_000_000,
+                channel: 0,
+                id: 2,
+                extended: false,
+                fd: false,
+                remote: false,
+                data: vec![2],
+            }],
+            false,
+            None,
+        )
+        .unwrap();
+        let loaded = load_sequence(&[late.clone(), early.clone()]).unwrap();
+        assert_eq!(
+            loaded.plan.files[0].path,
+            std::fs::canonicalize(&early).unwrap()
+        );
+        assert_eq!(loaded.files[0].path, loaded.plan.files[0].path);
+        assert_eq!(loaded.files[1].frames[0].id, 2);
+        assert!(loaded.still_current());
+        let tail = loaded.frame_tail(1);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].id, 2);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        crate::blf::write_log_file(
+            &early,
+            stamp,
+            &[crate::blf::FrameDraft {
+                offset_ns: 0,
+                channel: 0,
+                id: 1,
+                extended: false,
+                fd: false,
+                remote: false,
+                data: vec![9, 9],
+            }],
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(!loaded.still_current());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn import_progress_counts_file_bytes_and_cancel_stops_the_read() {
+        let dir = std::env::temp_dir().join(format!("canflow-import-meter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("meter.blf");
+        crate::blf::write_log_file(
+            &path,
+            crate::timeutil::CivilTime {
+                year: 2026,
+                month: 11,
+                day: 9,
+                hour: 0,
+                minute: 0,
+                second: 0,
+                millis: 0,
+            },
+            &[crate::blf::FrameDraft {
+                offset_ns: 0,
+                channel: 0,
+                id: 1,
+                extended: false,
+                fd: false,
+                remote: false,
+                data: vec![1, 2, 3, 4],
+            }],
+            false,
+            None,
+        )
+        .unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        let meter = ImportMeter::new();
+        let loaded = load_sequence_with(&[path.clone()], &meter).unwrap();
+        assert_eq!(loaded.files.len(), 1);
+        let progress = meter.snapshot();
+        assert!(progress.done);
+        assert!(!progress.cancelled);
+        assert_eq!(progress.bytes_total, size);
+        assert_eq!(progress.bytes_read, size);
+        assert!((progress.percent() - 100.0).abs() < f32::EPSILON);
+
+        let cancelled = ImportMeter::new();
+        cancelled.request_stop();
+        let err = load_sequence_with(&[path], &cancelled).unwrap_err();
+        assert!(crate::blf::is_import_cancelled(&err), "{err}");
+        assert!(cancelled.snapshot().cancelled);
+
+        let job = ImportJob::spawn(vec![dir.join("missing.blf")]);
+        for _ in 0..200 {
+            if job.progress().done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let missing = job.take_result().expect("job finished");
+        assert!(missing.is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
