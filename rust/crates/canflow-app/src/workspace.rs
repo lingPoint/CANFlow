@@ -513,6 +513,10 @@ impl Render for MainWindow {
             self.focused_once = true;
             window.focus(&self.focus, cx);
         }
+        let importing = self.panes.iter().any(|pane| pane.read(cx).importing());
+        if importing {
+            window.request_animation_frame();
+        }
         let status = {
             let pane = self.active_pane();
             pane.read(cx).status_line().to_string()

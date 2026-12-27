@@ -14,8 +14,9 @@
 //! open. A later length or mtime change means the cached frames are stale.
 
 use std::fs::File;
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use autors_blf::file::BlfFile;
 use autors_blf::objects::{
@@ -107,9 +108,37 @@ pub fn read_frames(path: &Path) -> Result<Vec<RecordedFrame>> {
 /// The file is opened once. The signature is captured before and after that
 /// open so a rewrite during the read is rejected.
 pub fn read_signed_frames(path: &Path) -> Result<SignedFrames> {
+    let stop = AtomicBool::new(false);
+    let bytes = AtomicU64::new(0);
+    read_signed_frames_controlled(path, &stop, &bytes)
+}
+
+/// Same sequential read as [`read_signed_frames`], with cancel and byte progress.
+///
+/// `bytes` counts bytes pulled from this file. `stop` is checked on each read
+/// and while frames are collected. A set flag returns [`import_cancelled`].
+pub fn read_signed_frames_controlled(
+    path: &Path,
+    stop: &AtomicBool,
+    bytes: &AtomicU64,
+) -> Result<SignedFrames> {
+    check_import_stop(stop)?;
     let before = file_signature(path)?;
-    let file = BlfFile::open(path).map_err(display_error)?;
-    let frames = frames_from_file(&file);
+    let file = File::open(path)?;
+    let reader = BufReader::new(ProgressReader {
+        inner: file,
+        stop,
+        bytes,
+    });
+    let parsed = BlfFile::parse_reader(reader).map_err(|err| {
+        if stop.load(Ordering::Relaxed) {
+            import_cancelled()
+        } else {
+            display_error(err)
+        }
+    })?;
+    check_import_stop(stop)?;
+    let frames = frames_from_file_controlled(&parsed, stop)?;
     let after = file_signature(path)?;
     if before != after {
         return Err(Error::message(format!(
@@ -121,6 +150,42 @@ pub fn read_signed_frames(path: &Path) -> Result<SignedFrames> {
         signature: after,
         frames,
     })
+}
+
+/// Error returned when an import stops because [`AtomicBool`] was set.
+pub fn import_cancelled() -> Error {
+    Error::message("导入已取消")
+}
+
+pub fn is_import_cancelled(err: &Error) -> bool {
+    err.to_string() == "导入已取消"
+}
+
+fn check_import_stop(stop: &AtomicBool) -> Result<()> {
+    if stop.load(Ordering::Relaxed) {
+        Err(import_cancelled())
+    } else {
+        Ok(())
+    }
+}
+
+struct ProgressReader<'a, R> {
+    inner: R,
+    stop: &'a AtomicBool,
+    bytes: &'a AtomicU64,
+}
+
+impl<R: Read> Read for ProgressReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "导入已取消"));
+        }
+        let read = self.inner.read(buf)?;
+        if read > 0 {
+            self.bytes.fetch_add(read as u64, Ordering::Relaxed);
+        }
+        Ok(read)
+    }
 }
 
 /// Identity of `path` now: length, timestamps, and inode where the OS has one.
@@ -381,15 +446,18 @@ fn draft_object(frame: &FrameDraft) -> BlfObject {
     }
 }
 
-fn frames_from_file(file: &BlfFile) -> Vec<RecordedFrame> {
+fn frames_from_file_controlled(file: &BlfFile, stop: &AtomicBool) -> Result<Vec<RecordedFrame>> {
     let origin = header_origin(&file.header);
     let mut frames = Vec::new();
-    for object in &file.objects {
+    for (index, object) in file.objects.iter().enumerate() {
+        if index % 1024 == 0 {
+            check_import_stop(stop)?;
+        }
         if let Some(frame) = frame_from_object(object, origin) {
             frames.push(frame);
         }
     }
-    frames
+    Ok(frames)
 }
 
 fn frame_from_object(object: &BlfObject, origin: f64) -> Option<RecordedFrame> {
@@ -880,6 +948,37 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(&path, &bytes).unwrap();
         assert!(!signature_still_current(&path, signed.signature));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn controlled_read_reports_bytes_and_honors_cancel() {
+        let path = temp_path("progress");
+        write_log_file(
+            &path,
+            start(),
+            &[FrameDraft {
+                offset_ns: 1_000_000_000,
+                channel: 0,
+                id: 0x10,
+                extended: false,
+                fd: false,
+                remote: false,
+                data: vec![1, 2, 3, 4],
+            }],
+            false,
+            None,
+        )
+        .unwrap();
+        let stop = AtomicBool::new(false);
+        let bytes = AtomicU64::new(0);
+        let signed = read_signed_frames_controlled(&path, &stop, &bytes).unwrap();
+        assert_eq!(signed.frames, read_frames(&path).unwrap());
+        assert!(bytes.load(Ordering::Relaxed) > 0);
+
+        stop.store(true, Ordering::Relaxed);
+        let err = read_signed_frames_controlled(&path, &stop, &bytes).unwrap_err();
+        assert!(is_import_cancelled(&err), "{err}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
