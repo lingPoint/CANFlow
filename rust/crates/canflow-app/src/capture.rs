@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
 
 use canflow_core::blf::RecordedFrame;
 use canflow_core::dbc::{message_match_label, saved_fingerprint_accepts, DatabaseSet};
@@ -15,8 +14,6 @@ use canflow_core::replay::{ImportJob, ImportProgress, LoadedCapture, ReplayPlan}
 use canflow_core::signal::SignalKey;
 use canflow_core::store::{PlotPoint, SampleStore};
 use canflow_core::waveform::{Gap, Sample, TimeRange};
-
-static STORE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug)]
 pub struct Band {
@@ -54,8 +51,7 @@ pub struct CaptureSession {
     pub plan: Option<ReplayPlan>,
     /// Signatures, plan, and frames from the last successful import.
     loaded: Option<LoadedCapture>,
-    store_path: PathBuf,
-    reader: Option<SampleStore>,
+    store: SampleStore,
     job: Option<DecodeJob>,
     import_job: Option<ImportJob>,
     pub note: String,
@@ -67,9 +63,6 @@ pub struct CaptureSession {
 
 impl CaptureSession {
     pub fn new() -> Self {
-        let seq = STORE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let store_path =
-            std::env::temp_dir().join(format!("canflow-m2-{}-{seq}.sqlite", std::process::id()));
         Self {
             blf: Vec::new(),
             dbc_files: BTreeMap::new(),
@@ -80,8 +73,7 @@ impl CaptureSession {
             project: ProjectDocument::empty(),
             plan: None,
             loaded: None,
-            store_path,
-            reader: None,
+            store: SampleStore::new(),
             job: None,
             import_job: None,
             note: String::new(),
@@ -528,9 +520,6 @@ impl CaptureSession {
         if progress.done {
             self.job = None;
         }
-        if progress.samples > 0 {
-            self.ensure_reader();
-        }
         changed
     }
 
@@ -566,15 +555,11 @@ impl CaptureSession {
             self.overview.clear();
             return;
         }
-        self.ensure_reader();
-        let Some(reader) = &self.reader else {
-            self.series.clear();
-            return;
-        };
         let keys = self.active_keys();
         let mut series = Vec::new();
         for key in keys {
-            let points = reader
+            let points = self
+                .store
                 .plot_points(&key.storage_key(), view.start, view.end, 900)
                 .unwrap_or_default();
             series.push(SeriesSlice {
@@ -597,7 +582,8 @@ impl CaptureSession {
         self.series = series;
         if let Some(domain) = self.domain() {
             if let Some(key) = self.series.first().map(|series| series.key.clone()) {
-                let overview = reader
+                let overview = self
+                    .store
                     .plot_points(&key.storage_key(), domain.start, domain.end, 160)
                     .unwrap_or_default();
                 self.overview = overview
@@ -646,8 +632,7 @@ impl CaptureSession {
             job.detach();
         }
         self.cached_view = None;
-        self.reader = None;
-        self.remove_store_files();
+        self.store = SampleStore::new();
         if self.drop_stale_cache() {
             return;
         }
@@ -666,7 +651,7 @@ impl CaptureSession {
             blf: self.blf.clone(),
             databases,
             signals,
-            store_path: self.store_path.clone(),
+            store: self.store.clone(),
             plan: loaded.plan.clone(),
             frames: loaded.frames_by_file(),
         }));
@@ -685,27 +670,13 @@ impl CaptureSession {
             job.detach();
         }
         self.loaded = None;
-        self.reader = None;
+        self.store = SampleStore::new();
         self.series.clear();
         self.overview.clear();
         self.cached_view = None;
         self.cached_samples = u64::MAX;
-        self.remove_store_files();
         self.note = "BLF 已变化，请重新导入".into();
         true
-    }
-
-    fn remove_store_files(&self) {
-        let _ = std::fs::remove_file(&self.store_path);
-        let _ = std::fs::remove_file(sidecar(&self.store_path, "-wal"));
-        let _ = std::fs::remove_file(sidecar(&self.store_path, "-shm"));
-    }
-
-    fn ensure_reader(&mut self) {
-        if self.needs_reimport() || self.reader.is_some() || !self.store_path.is_file() {
-            return;
-        }
-        self.reader = SampleStore::open(&self.store_path).ok();
     }
 
     fn mapping_refs(&self, project_path: &Path) -> Result<Vec<DbcReference>, String> {
@@ -752,9 +723,7 @@ impl Drop for CaptureSession {
     fn drop(&mut self) {
         self.cancel_import();
         self.job.take();
-        self.reader.take();
         self.loaded.take();
-        self.remove_store_files();
     }
 }
 
@@ -817,12 +786,6 @@ fn bands_from(points: &[PlotPoint], end: f64) -> Vec<Band> {
         }
     }
     bands
-}
-
-fn sidecar(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(suffix);
-    path.with_file_name(name)
 }
 
 #[cfg(test)]

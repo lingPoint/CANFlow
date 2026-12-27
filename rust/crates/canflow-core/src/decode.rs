@@ -22,7 +22,7 @@ pub struct DecodeRequest {
     pub blf: Vec<PathBuf>,
     pub databases: DatabaseSet,
     pub signals: Vec<SignalKey>,
-    pub store_path: PathBuf,
+    pub store: SampleStore,
     /// Replay plan from the import that produced [`Self::frames`].
     pub plan: ReplayPlan,
     /// Frames in [`ReplayPlan::files`] order. One `Arc` per file.
@@ -58,7 +58,7 @@ pub fn decode_capture(request: &DecodeRequest, stop: &AtomicBool) -> Result<Deco
             cancelled: false,
         });
     }
-    let mut store = SampleStore::open(&request.store_path)?;
+    let store = request.store.clone();
     let mut written = 0_u64;
     for frames in &request.frames {
         if stop.load(Ordering::Relaxed) {
@@ -72,7 +72,7 @@ pub fn decode_capture(request: &DecodeRequest, stop: &AtomicBool) -> Result<Deco
             frames,
             &request.databases,
             &request.signals,
-            &mut store,
+            &store,
             stop,
         )?;
         if stop.load(Ordering::Relaxed) {
@@ -97,7 +97,7 @@ fn decode_file(
     frames: &[RecordedFrame],
     databases: &DatabaseSet,
     signals: &[SignalKey],
-    store: &mut SampleStore,
+    store: &SampleStore,
     stop: &AtomicBool,
 ) -> Result<u64> {
     let mut written = 0_u64;
@@ -284,20 +284,19 @@ BO_ 256 Engine: 8 ECU
             extended: false,
             name: "EngineSpeed".into(),
         };
-        let store_path = dir.join("samples.sqlite");
+        let store = SampleStore::new();
         let loaded = crate::replay::load_sequence(&[blf.clone()]).unwrap();
         let request = DecodeRequest {
             blf: vec![blf.clone()],
             databases,
             signals: vec![key.clone()],
-            store_path: store_path.clone(),
+            store: store.clone(),
             plan: loaded.plan.clone(),
             frames: loaded.frames_by_file(),
         };
         let report = decode_capture(&request, &AtomicBool::new(false)).unwrap();
         assert!(!report.cancelled);
         assert_eq!(report.samples, 2);
-        let store = SampleStore::open(&store_path).unwrap();
         let nearest = store
             .nearest_sample(
                 &key.storage_key(),
@@ -310,15 +309,14 @@ BO_ 256 Engine: 8 ECU
         assert!((nearest.1 - 1000.0).abs() < 1e-6, "{}", nearest.1);
 
         std::fs::remove_file(&blf).unwrap();
-        let second_store = dir.join("samples-again.sqlite");
+        let second_store = SampleStore::new();
         let again = DecodeRequest {
-            store_path: second_store.clone(),
+            store: second_store.clone(),
             ..request.clone()
         };
         let second = decode_capture(&again, &AtomicBool::new(false)).unwrap();
         assert_eq!(second.samples, 2);
-        let store = SampleStore::open(&second_store).unwrap();
-        let nearest = store
+        let nearest = second_store
             .nearest_sample(
                 &key.storage_key(),
                 second.plan.start().unwrap(),
