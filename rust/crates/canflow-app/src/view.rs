@@ -9,7 +9,7 @@ use std::time::Instant;
 use canflow_core::blf::RecordedFrame;
 use canflow_core::replay::{Playback, ReplayPlan, Transport};
 use canflow_core::session::WindowId;
-use canflow_core::timeutil::format_playhead;
+use canflow_core::timeutil::{format_clock_fraction, format_playhead};
 use canflow_core::waveform::{self, Gap, Sample, StoredBand, TimeRange};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::progress::Progress;
@@ -104,7 +104,7 @@ impl AnalysisWindow {
             playback,
             focused: 0,
             hidden: BTreeSet::new(),
-            show_band: true,
+            show_band: false,
             measure_armed: false,
             measures: [None, None],
             status: "离线回放。可从命令行打开：canflow --blf 记录.blf --dbc 0:数据库.dbc".into(),
@@ -194,11 +194,23 @@ impl AnalysisWindow {
     }
 
     pub(crate) fn playhead_reading(&self) -> Option<f64> {
-        waveform::value_at(
-            self.focused_samples(),
-            &self.focused_gaps(),
-            self.playhead(),
-        )
+        self.held_reading(self.focused, self.playhead())
+    }
+
+    fn held_reading(&self, index: usize, timestamp: f64) -> Option<f64> {
+        if self
+            .focused_gaps()
+            .iter()
+            .any(|gap| gap.contains(timestamp))
+        {
+            return None;
+        }
+        let key = self.signal_key(index);
+        self.session
+            .sample_store()
+            .held_value(&key, timestamp)
+            .ok()
+            .flatten()
     }
 
     pub(crate) fn start_replay(&mut self) {
@@ -283,14 +295,6 @@ impl AnalysisWindow {
             .unwrap_or_else(|| self.domain().start)
     }
 
-    fn focused_samples(&self) -> &[Sample] {
-        self.session
-            .series
-            .get(self.focused)
-            .map(|series| series.samples.as_slice())
-            .unwrap_or(&[])
-    }
-
     fn focused_unit(&self) -> &str {
         self.session
             .series
@@ -331,8 +335,18 @@ impl AnalysisWindow {
     }
 
     fn seek_timestamp(&mut self, timestamp: f64) {
-        let snapped = waveform::snap_sample(self.focused_samples(), self.view, timestamp)
-            .map(|sample| sample.t)
+        let snapped = self
+            .session
+            .sample_store()
+            .nearest_sample(
+                &self.signal_key(self.focused),
+                timestamp,
+                self.view.start,
+                self.view.end,
+            )
+            .ok()
+            .flatten()
+            .map(|sample| sample.0)
             .unwrap_or(timestamp);
         if self.measure_armed {
             if self.measures[0].is_none() || self.measures[1].is_some() {
@@ -346,9 +360,8 @@ impl AnalysisWindow {
     }
 
     fn describe_playhead(&mut self) {
-        let gaps = self.focused_gaps();
         let at = self.playhead();
-        let value = waveform::value_at(self.focused_samples(), &gaps, at);
+        let value = self.held_reading(self.focused, at);
         let reading = match value {
             Some(value) => format!("{value:.1} {}", self.focused_unit()),
             None => "空档".into(),
@@ -407,14 +420,13 @@ impl AnalysisWindow {
 
     fn step_playhead(&mut self, direction: i32) {
         let at = self.playhead();
-        let samples = self.focused_samples();
-        let next = if direction > 0 {
-            samples.iter().find(|sample| sample.t > at + 1e-9)
-        } else {
-            samples.iter().rev().find(|sample| sample.t < at - 1e-9)
-        };
-        if let Some(sample) = next {
-            let timestamp = sample.t;
+        let next = self
+            .session
+            .sample_store()
+            .neighbor_sample(&self.signal_key(self.focused), at, direction > 0)
+            .ok()
+            .flatten();
+        if let Some((timestamp, _)) = next {
             self.playback.seek(timestamp);
             if timestamp < self.view.start || timestamp > self.view.end {
                 self.view = waveform::pan_range(
@@ -432,7 +444,8 @@ impl AnalysisWindow {
         if span <= 0.0 {
             0.0
         } else {
-            (span / 40.0).clamp(0.05, 30.0).min(span)
+            // One millisecond is short enough to separate ordinary CAN frames.
+            0.001_f64.min(span)
         }
     }
 
@@ -582,6 +595,24 @@ impl AnalysisWindow {
             .collect()
     }
 
+    fn hover_book(&self, cx: &App) -> tracks::HoverBook {
+        let series = self
+            .visible_indices()
+            .into_iter()
+            .map(|index| tracks::HoverSeries {
+                name: self.signal_name(index).into(),
+                unit: self.signal_unit(index).into(),
+                color: series_color(index, cx),
+                key: self.signal_key(index).into(),
+            })
+            .collect();
+        tracks::HoverBook {
+            series: Rc::new(series),
+            gaps: Rc::new(self.focused_gaps()),
+            store: self.session.sample_store(),
+        }
+    }
+
     fn plot_width(&self) -> f32 {
         self.plot_bounds
             .get()
@@ -665,8 +696,18 @@ impl AnalysisWindow {
     }
 
     fn format_time(&self, timestamp: f64) -> String {
+        let fine = self.view.span() < 1.0;
         if self.time_relative {
-            format!("{:.3} s", timestamp - self.domain().start)
+            let offset = timestamp - self.domain().start;
+            if fine {
+                format!("{offset:.6} s")
+            } else {
+                format!("{offset:.3} s")
+            }
+        } else if fine {
+            let civil = format_playhead(timestamp);
+            let clock = format_clock_fraction(timestamp, true);
+            format!("{} {clock}", civil.split(' ').next().unwrap_or(""))
         } else {
             format_playhead(timestamp)
         }
@@ -829,7 +870,7 @@ impl Render for AnalysisWindow {
         self.sync_slider(window, cx);
         let playhead = self.playhead();
         let tracks = self.track_stack(cx);
-        let overview = self.overview_bar(cx);
+        let slider = self.time_slider();
         let body = if !self.using_capture() {
             div()
                 .flex_1()
@@ -908,7 +949,7 @@ impl Render for AnalysisWindow {
                                 .flex()
                                 .flex_col()
                                 .child(tracks)
-                                .child(overview)
+                                .child(slider)
                                 .into_any_element(),
                         ),
                 )
@@ -1095,7 +1136,6 @@ impl AnalysisWindow {
     }
 
     fn signal_list(&self, playhead: f64, cx: &mut Context<Self>) -> impl IntoElement {
-        let gaps = self.focused_gaps();
         let theme = cx.theme();
         let visible_count = self.visible_indices().len();
         let mut list = div()
@@ -1122,13 +1162,12 @@ impl AnalysisWindow {
                 .child(div().w(px(72.0)).child("游标值")),
         );
         for index in 0..self.signal_count() {
-            let samples = self.signal_samples(index);
             let unit = self.signal_unit(index);
             let name = self.signal_name(index);
             let meta = self.signal_meta(index);
             let key = self.signal_key(index);
             let visible = self.signal_visible(index);
-            let value = waveform::value_at(samples, &gaps, playhead);
+            let value = self.held_reading(index, playhead);
             let text = if !visible {
                 "隐藏".into()
             } else {
@@ -1321,13 +1360,37 @@ impl AnalysisWindow {
                     .child("勾选左侧信号以显示轨道"),
             );
         }
-        let last = visible.len() - 1;
+        let row_count = visible.len();
+        let last = row_count - 1;
+        let hover = self.hover_book(cx);
+        let plot_width = (width - AXIS_WIDTH - RIGHT_GUTTER).max(32.0);
+        let mut frame_tracks = Vec::new();
         for (row, index) in visible.into_iter().enumerate() {
             let bands = self.signal_bands(index);
+            let samples = self.signal_samples(index);
+            let mark = self
+                .session
+                .series
+                .get(index)
+                .is_some_and(|series| series.raw)
+                && tracks::frames_are_separable(samples, view, plot_width);
+            if mark {
+                let (low, high) =
+                    waveform::axis_span_with_bands(samples, &gaps, view, &bands);
+                frame_tracks.push(tracks::FrameTrack {
+                    samples: samples.to_vec(),
+                    gaps: gaps.clone(),
+                    color: series_color(index, cx),
+                    y_domain: (low, high),
+                    show_x_axis: row == last,
+                    row,
+                    row_count,
+                });
+            }
             stack = stack.child(div().flex_1().min_h(px(72.0)).child(tracks::track_row(
                 self.window_id,
                 index,
-                self.signal_samples(index),
+                samples,
                 &gaps,
                 &bands,
                 view,
@@ -1335,14 +1398,18 @@ impl AnalysisWindow {
                 &self.signal_unit(index),
                 &self.signal_name(index),
                 series_color(index, cx),
-                self.show_band,
+                self.show_band && !mark,
                 row == last,
                 true,
                 muted,
                 self.time_labels(),
+                Some(hover.clone()),
             )));
         }
         let theme = cx.theme();
+        if !frame_tracks.is_empty() {
+            stack = stack.child(tracks::frame_overlay(view, frame_tracks));
+        }
         stack.child(tracks::cursor_overlay(
             view,
             self.playhead(),
@@ -1352,52 +1419,10 @@ impl AnalysisWindow {
         ))
     }
 
-    fn overview_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let gaps = self.focused_gaps();
-        let domain = self.domain();
-        let focused = self.focused.min(self.signal_count().saturating_sub(1));
-        let samples = if self.using_capture() && !self.session.overview.is_empty() {
-            self.session.overview.as_slice()
-        } else {
-            self.signal_samples(focused)
-        };
-        let color = series_color(focused, cx);
+    fn time_slider(&self) -> impl IntoElement {
         div()
             .px(px(12.0))
             .pb(px(8.0))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("全程"),
-                    )
-                    .child(div().flex_1().h(px(36.0)).child(tracks::overview_chart(
-                        self.window_id,
-                        samples,
-                        &gaps,
-                        domain,
-                        self.plot_width(),
-                        &self.signal_unit(focused),
-                        &self.signal_name(focused),
-                        color,
-                        cx.theme().muted,
-                        self.time_labels(),
-                    )))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(self.format_time(self.playhead())),
-                    ),
-            )
             .child(Slider::new(&self.slider).accessibility_label("可见时间范围"))
     }
 

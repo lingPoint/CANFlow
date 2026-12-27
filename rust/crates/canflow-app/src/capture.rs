@@ -29,6 +29,8 @@ pub struct SeriesSlice {
     pub unit: String,
     pub samples: Vec<Sample>,
     pub bands: Vec<Band>,
+    /// True when `samples` are the raw frames in the current view.
+    pub raw: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -58,7 +60,6 @@ pub struct CaptureSession {
     cached_view: Option<TimeRange>,
     cached_samples: u64,
     pub series: Vec<SeriesSlice>,
-    pub overview: Vec<Sample>,
 }
 
 impl CaptureSession {
@@ -80,7 +81,6 @@ impl CaptureSession {
             cached_view: None,
             cached_samples: u64::MAX,
             series: Vec::new(),
-            overview: Vec::new(),
         }
     }
 
@@ -107,6 +107,10 @@ impl CaptureSession {
             })
             .map(|reference| reference.key.clone())
             .collect()
+    }
+
+    pub fn sample_store(&self) -> SampleStore {
+        self.store.clone()
     }
 
     pub fn gaps(&self) -> Vec<Gap> {
@@ -552,49 +556,56 @@ impl CaptureSession {
         }
         if self.needs_reimport() {
             self.series.clear();
-            self.overview.clear();
             return;
         }
         let keys = self.active_keys();
         let mut series = Vec::new();
         for key in keys {
-            let points = self
+            let storage = key.storage_key();
+            let raw = self
                 .store
-                .plot_points(&key.storage_key(), view.start, view.end, 900)
+                .view_samples(&storage, view.start, view.end)
                 .unwrap_or_default();
+            // Keep every frame once the view is small enough to inspect them.
+            // Wider views stay on the decimated display bins.
+            let (samples, bands, raw_frames) = if !raw.is_empty() && raw.len() <= 4_000 {
+                (
+                    raw.into_iter()
+                        .map(|(t, value)| Sample { t, value })
+                        .collect(),
+                    Vec::new(),
+                    true,
+                )
+            } else {
+                let points = self
+                    .store
+                    .plot_points(&storage, view.start, view.end, 900)
+                    .unwrap_or_default();
+                (
+                    points
+                        .iter()
+                        .map(|point| Sample {
+                            t: point.timestamp,
+                            value: point.sample,
+                        })
+                        .collect(),
+                    bands_from(&points, view.end),
+                    false,
+                )
+            };
             series.push(SeriesSlice {
                 unit: self
                     .databases
                     .as_ref()
                     .map(|databases| databases.unit(&key))
                     .unwrap_or_default(),
-                samples: points
-                    .iter()
-                    .map(|point| Sample {
-                        t: point.timestamp,
-                        value: point.sample,
-                    })
-                    .collect(),
-                bands: bands_from(&points, view.end),
+                samples,
+                bands,
+                raw: raw_frames,
                 key,
             });
         }
         self.series = series;
-        if let Some(domain) = self.domain() {
-            if let Some(key) = self.series.first().map(|series| series.key.clone()) {
-                let overview = self
-                    .store
-                    .plot_points(&key.storage_key(), domain.start, domain.end, 160)
-                    .unwrap_or_default();
-                self.overview = overview
-                    .into_iter()
-                    .map(|point| Sample {
-                        t: point.timestamp,
-                        value: point.sample,
-                    })
-                    .collect();
-            }
-        }
         self.cached_view = Some(view);
         self.cached_samples = generation;
     }
@@ -672,7 +683,6 @@ impl CaptureSession {
         self.loaded = None;
         self.store = SampleStore::new();
         self.series.clear();
-        self.overview.clear();
         self.cached_view = None;
         self.cached_samples = u64::MAX;
         self.note = "BLF 已变化，请重新导入".into();
