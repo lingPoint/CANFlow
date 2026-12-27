@@ -591,12 +591,13 @@ impl AnalysisWindow {
                 name: self.signal_name(index).into(),
                 unit: self.signal_unit(index).into(),
                 color: series_color(index, cx),
-                samples: Rc::new(self.signal_samples(index).to_vec()),
+                key: self.signal_key(index).into(),
             })
             .collect();
         tracks::HoverBook {
             series: Rc::new(series),
             gaps: Rc::new(self.focused_gaps()),
+            store: self.session.sample_store(),
         }
     }
 

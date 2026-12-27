@@ -5,10 +5,11 @@
 
 use std::rc::Rc;
 
+use canflow_core::store::SampleStore;
 use canflow_core::timeutil::format_chart_time;
 use canflow_core::waveform::{
-    self, axis_span_with_bands, chart_slots, chart_spans_with_bands, ChartSlot, Gap, Sample,
-    StoredBand, TimeRange,
+    axis_span_with_bands, chart_slots, chart_spans_with_bands, ChartSlot, Gap, Sample, StoredBand,
+    TimeRange,
 };
 use gpui_kit::component::chart::LineChart;
 use gpui_kit::component::plot::AxisLabelPlacement;
@@ -52,23 +53,32 @@ pub struct HoverSeries {
     pub name: SharedString,
     pub unit: SharedString,
     pub color: Hsla,
-    pub samples: Rc<Vec<Sample>>,
+    pub key: SharedString,
 }
 
-/// Signals checked as shown, plus the capture gaps shared by every track.
+/// Signals checked as shown, plus the raw sample store and capture gaps.
 #[derive(Clone)]
 pub struct HoverBook {
     pub series: Rc<Vec<HoverSeries>>,
     pub gaps: Rc<Vec<Gap>>,
+    pub store: SampleStore,
 }
 
-/// Step value of one signal at `timestamp`, matching the track readout.
-pub fn hover_reading(samples: &[Sample], gaps: &[Gap], timestamp: f64, unit: &str) -> String {
-    match waveform::value_at(samples, gaps, timestamp) {
+/// Format one hover readout. `None` means the cursor is in a gap or before the first sample.
+pub fn hover_reading(value: Option<f64>, unit: &str) -> String {
+    match value {
         Some(value) if unit.is_empty() => format!("{value:.2}"),
         Some(value) => format!("{value:.2} {unit}"),
         None => "空档".into(),
     }
+}
+
+fn series_reading(book: &HoverBook, series: &HoverSeries, timestamp: f64) -> String {
+    if book.gaps.iter().any(|gap| gap.contains(timestamp)) {
+        return hover_reading(None, &series.unit);
+    }
+    let value = book.store.held_value(&series.key, timestamp).ok().flatten();
+    hover_reading(value, &series.unit)
 }
 
 fn hover_tooltip(point: &PlotPoint, book: &HoverBook, cx: &App) -> gpui_kit::Div {
@@ -80,7 +90,7 @@ fn hover_tooltip(point: &PlotPoint, book: &HoverBook, cx: &App) -> gpui_kit::Div
         .max_h(px(280.0))
         .child(div().child(point.time_label.clone()));
     for series in book.series.iter() {
-        let reading = hover_reading(&series.samples, &book.gaps, point.t, &series.unit);
+        let reading = series_reading(book, series, point.t);
         tip = tip.child(
             div()
                 .flex()
@@ -437,18 +447,11 @@ fn paint_cursor(
 #[cfg(test)]
 mod tests {
     use super::hover_reading;
-    use canflow_core::waveform::{Gap, Sample};
 
     #[test]
-    fn hover_reading_holds_the_step_and_marks_a_gap() {
-        let samples = [Sample { t: 1.0, value: 2.0 }, Sample { t: 2.0, value: 4.5 }];
-        let gaps = [Gap {
-            start: 3.0,
-            end: 4.0,
-        }];
-        assert_eq!(hover_reading(&samples, &gaps, 1.5, "null"), "2.00 null");
-        assert_eq!(hover_reading(&samples, &gaps, 2.5, ""), "4.50");
-        assert_eq!(hover_reading(&samples, &gaps, 3.2, "null"), "空档");
-        assert_eq!(hover_reading(&samples, &gaps, 0.5, "Unitless"), "空档");
+    fn hover_reading_formats_a_value_or_a_gap() {
+        assert_eq!(hover_reading(Some(2.0), "null"), "2.00 null");
+        assert_eq!(hover_reading(Some(4.5), ""), "4.50");
+        assert_eq!(hover_reading(None, "null"), "空档");
     }
 }

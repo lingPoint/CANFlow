@@ -144,6 +144,18 @@ impl SampleStore {
         })
     }
 
+    /// Raw value held at `timestamp`: the last sample at or before that instant.
+    pub fn held_value(&self, signal: &str, timestamp: f64) -> Result<Option<f64>> {
+        let inner = self.read_guard()?;
+        let Some(data) = inner.signals.get(signal) else {
+            return Ok(None);
+        };
+        Ok(
+            last_in_range(&data.samples, f64::NEG_INFINITY, timestamp, true)
+                .map(|(_, value)| value),
+        )
+    }
+
     pub fn plot_points(
         &self,
         signal: &str,
@@ -658,6 +670,9 @@ mod tests {
         assert_eq!(points.len(), 1);
         assert_eq!(points[0].timestamp, 1.0);
         assert_eq!(points[0].sample, 4.0);
+        assert_eq!(store.held_value("Speed", 2.5).unwrap(), Some(4.0));
+        assert_eq!(store.held_value("Speed", 5.0).unwrap(), Some(9.0));
+        assert_eq!(store.held_value("Speed", 0.5).unwrap(), None);
     }
 
     #[test]

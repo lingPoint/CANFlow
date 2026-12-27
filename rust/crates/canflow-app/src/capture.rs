@@ -107,6 +107,10 @@ impl CaptureSession {
             .collect()
     }
 
+    pub fn sample_store(&self) -> SampleStore {
+        self.store.clone()
+    }
+
     pub fn gaps(&self) -> Vec<Gap> {
         self.plan
             .as_ref()
