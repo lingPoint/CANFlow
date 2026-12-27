@@ -380,6 +380,125 @@ pub fn track_row(
     row.child(plots).child(div().w(px(RIGHT_GUTTER)).h_full())
 }
 
+/// One track whose raw frames should be marked on top of the step curve.
+#[derive(Clone)]
+pub struct FrameTrack {
+    pub samples: Vec<Sample>,
+    pub gaps: Vec<Gap>,
+    pub color: Hsla,
+    pub y_domain: (f64, f64),
+    pub show_x_axis: bool,
+}
+
+pub fn frame_overlay(view: TimeRange, tracks: Vec<FrameTrack>) -> impl gpui_kit::IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            paint_frame_tracks(bounds, window, view, &tracks);
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
+fn paint_frame_tracks(
+    bounds: Bounds<gpui_kit::Pixels>,
+    window: &mut Window,
+    view: TimeRange,
+    tracks: &[FrameTrack],
+) {
+    if tracks.is_empty() || view.span() <= 0.0 {
+        return;
+    }
+    let row_height = bounds.size.height / tracks.len() as f32;
+    for (index, track) in tracks.iter().enumerate() {
+        let row = Bounds {
+            origin: point(
+                bounds.origin.x,
+                bounds.origin.y + row_height * index as f32,
+            ),
+            size: size(bounds.size.width, row_height),
+        };
+        paint_frames(
+            row,
+            window,
+            &track.samples,
+            &track.gaps,
+            view,
+            track.y_domain,
+            track.color,
+            track.show_x_axis,
+            true,
+        );
+    }
+}
+
+/// True when neighboring frames are far enough apart to draw as separate marks.
+pub fn frames_are_separable(samples: &[Sample], view: TimeRange, plot_width: f32) -> bool {
+    let count = samples
+        .iter()
+        .filter(|sample| sample.t >= view.start && sample.t <= view.end)
+        .count();
+    count > 0 && (count == 1 || plot_width / count as f32 >= 6.0)
+}
+
+fn paint_frames(
+    bounds: Bounds<gpui_kit::Pixels>,
+    window: &mut Window,
+    samples: &[Sample],
+    gaps: &[Gap],
+    view: TimeRange,
+    y_domain: (f64, f64),
+    color: Hsla,
+    show_x_axis: bool,
+    show_y_axis: bool,
+) {
+    if view.span() <= 0.0 || y_domain.1 <= y_domain.0 {
+        return;
+    }
+    let plot_left = if show_y_axis {
+        bounds.origin.x + px(AXIS_WIDTH)
+    } else {
+        bounds.origin.x
+    };
+    let plot_width = if show_y_axis {
+        (bounds.size.width - px(AXIS_WIDTH) - px(RIGHT_GUTTER)).max(px(1.0))
+    } else {
+        (bounds.size.width - px(RIGHT_GUTTER)).max(px(1.0))
+    };
+    // Match LineChart: 10px headroom above the domain, and the x-axis gutter
+    // only on the row that draws time labels. TEXT_SIZE 10 + TEXT_GAP 2 * 4.
+    let axis_gap = if show_x_axis { 18.0 } else { 0.0 };
+    let plot_height = (bounds.size.height / px(1.0) - axis_gap).max(1.0);
+    let radius = 3.5;
+    for sample in samples {
+        if sample.t < view.start || sample.t > view.end {
+            continue;
+        }
+        if gaps.iter().any(|gap| gap.contains(sample.t)) {
+            continue;
+        }
+        if !sample.value.is_finite() {
+            continue;
+        }
+        let fraction = ((sample.t - view.start) / view.span()).clamp(0.0, 1.0) as f32;
+        let x = plot_left + plot_width * fraction;
+        let y_frac = ((sample.value - y_domain.0) / (y_domain.1 - y_domain.0)).clamp(0.0, 1.0) as f32;
+        let y = bounds.origin.y + px(plot_height - (plot_height - 10.0) * y_frac);
+        window.paint_quad(quad(
+            Bounds {
+                origin: point(x - px(radius), y - px(radius)),
+                size: size(px(radius * 2.0), px(radius * 2.0)),
+            },
+            px(radius),
+            color,
+            px(0.0),
+            color,
+            BorderStyle::Solid,
+        ));
+    }
+}
+
 pub fn cursor_overlay(
     view: TimeRange,
     playhead: f64,
@@ -448,10 +567,33 @@ fn paint_cursor(
 mod tests {
     use super::hover_reading;
 
+    use super::frames_are_separable;
+    use canflow_core::waveform::{Sample, TimeRange};
+
     #[test]
     fn hover_reading_formats_a_value_or_a_gap() {
         assert_eq!(hover_reading(Some(2.0), "null"), "2.00 null");
         assert_eq!(hover_reading(Some(4.5), ""), "4.50");
         assert_eq!(hover_reading(None, "null"), "空档");
+    }
+
+    #[test]
+    fn frame_marks_appear_only_when_frames_have_room() {
+        let view = TimeRange {
+            start: 0.0,
+            end: 1.0,
+        };
+        let sparse = [
+            Sample { t: 0.1, value: 1.0 },
+            Sample { t: 0.4, value: 2.0 },
+        ];
+        let dense: Vec<Sample> = (0..200)
+            .map(|index| Sample {
+                t: index as f64 / 200.0,
+                value: 1.0,
+            })
+            .collect();
+        assert!(frames_are_separable(&sparse, view, 800.0));
+        assert!(!frames_are_separable(&dense, view, 800.0));
     }
 }

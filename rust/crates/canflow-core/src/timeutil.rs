@@ -126,10 +126,40 @@ pub fn format_axis(timestamp: f64, span_seconds: f64) -> String {
     }
 }
 
+/// Clock text that keeps the sub-second part needed to tell frames apart.
+pub fn format_clock_fraction(timestamp: f64, micros: bool) -> String {
+    if !micros {
+        let civil = civil_from_unix(timestamp);
+        return format!(
+            "{:02}:{:02}:{:02}.{:03}",
+            civil.hour, civil.minute, civil.second, civil.millis
+        );
+    }
+    let mut whole = timestamp.floor();
+    let mut fraction = ((timestamp - whole) * 1_000_000.0).round() as i64;
+    if fraction >= 1_000_000 {
+        whole += 1.0;
+        fraction -= 1_000_000;
+    }
+    let civil = civil_from_unix(whole);
+    format!(
+        "{:02}:{:02}:{:02}.{:06}",
+        civil.hour, civil.minute, civil.second, fraction
+    )
+}
+
 /// Chart axis and tooltip text. Relative mode matches the window's offset readout.
+/// A view shorter than one second keeps microseconds so neighboring frames stay distinct.
 pub fn format_chart_time(timestamp: f64, span_seconds: f64, relative: bool, origin: f64) -> String {
+    let fine = span_seconds < 1.0;
     if relative {
-        format!("{:.3} s", timestamp - origin)
+        if fine {
+            format!("{:.6} s", timestamp - origin)
+        } else {
+            format!("{:.3} s", timestamp - origin)
+        }
+    } else if fine {
+        format_clock_fraction(timestamp, true)
     } else {
         format_axis(timestamp, span_seconds)
     }
@@ -138,8 +168,8 @@ pub fn format_chart_time(timestamp: f64, span_seconds: f64, relative: bool, orig
 pub fn format_playhead(timestamp: f64) -> String {
     let civil = civil_from_unix(timestamp);
     format!(
-        "{}月{}日 {:02}:{:02}:{:02}",
-        civil.month, civil.day, civil.hour, civil.minute, civil.second
+        "{}月{}日 {:02}:{:02}:{:02}.{:03}",
+        civil.month, civil.day, civil.hour, civil.minute, civil.second, civil.millis
     )
 }
 
@@ -192,5 +222,10 @@ mod tests {
             format_chart_time(stamp + 1.25, 30.0, false, stamp),
             format_axis(stamp + 1.25, 30.0)
         );
+        assert_eq!(
+            format_chart_time(stamp + 1.2504, 0.2, true, stamp),
+            "1.250400 s"
+        );
+        assert_eq!(format_playhead(stamp + 1.25), "11月9日 00:00:01.250");
     }
 }

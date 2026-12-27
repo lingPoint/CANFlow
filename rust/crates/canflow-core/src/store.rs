@@ -144,6 +144,53 @@ impl SampleStore {
         })
     }
 
+    /// Raw samples that draw the current view, including the frame held at `start`.
+    ///
+    /// The held frame keeps the step curve connected when the window opens
+    /// between two samples. Samples inside `[start, end]` are the frames
+    /// themselves, not a decimated display bin.
+    pub fn view_samples(&self, signal: &str, start: f64, end: f64) -> Result<Vec<(f64, f64)>> {
+        if end < start {
+            return Ok(Vec::new());
+        }
+        let inner = self.read_guard()?;
+        let Some(data) = inner.signals.get(signal) else {
+            return Ok(Vec::new());
+        };
+        let lo = lower_bound_ts(&data.samples, start);
+        let hi = upper_bound_ts(&data.samples, end);
+        let mut samples = Vec::with_capacity(hi.saturating_sub(lo) + 1);
+        if lo > 0 && data.samples[lo - 1].0 < start {
+            samples.push(data.samples[lo - 1]);
+        }
+        samples.extend_from_slice(&data.samples[lo..hi]);
+        Ok(samples)
+    }
+
+    /// Neighboring raw frame of `timestamp`. `forward` looks later in the log.
+    pub fn neighbor_sample(
+        &self,
+        signal: &str,
+        timestamp: f64,
+        forward: bool,
+    ) -> Result<Option<(f64, f64)>> {
+        let inner = self.read_guard()?;
+        let Some(data) = inner.signals.get(signal) else {
+            return Ok(None);
+        };
+        if forward {
+            let index = data
+                .samples
+                .partition_point(|sample| sample.0 <= timestamp + 1e-9);
+            Ok(data.samples.get(index).copied())
+        } else {
+            let index = data
+                .samples
+                .partition_point(|sample| sample.0 < timestamp - 1e-9);
+            Ok(index.checked_sub(1).map(|index| data.samples[index]))
+        }
+    }
+
     /// Raw value held at `timestamp`: the last sample at or before that instant.
     pub fn held_value(&self, signal: &str, timestamp: f64) -> Result<Option<f64>> {
         let inner = self.read_guard()?;
@@ -673,6 +720,22 @@ mod tests {
         assert_eq!(store.held_value("Speed", 2.5).unwrap(), Some(4.0));
         assert_eq!(store.held_value("Speed", 5.0).unwrap(), Some(9.0));
         assert_eq!(store.held_value("Speed", 0.5).unwrap(), None);
+        assert_eq!(
+            store.view_samples("Speed", 2.0, 3.0).unwrap(),
+            vec![(1.0, 4.0)]
+        );
+        assert_eq!(
+            store.view_samples("Speed", 1.0, 5.0).unwrap(),
+            vec![(1.0, 4.0), (5.0, 9.0)]
+        );
+        assert_eq!(
+            store.neighbor_sample("Speed", 1.0, true).unwrap(),
+            Some((5.0, 9.0))
+        );
+        assert_eq!(
+            store.neighbor_sample("Speed", 5.0, false).unwrap(),
+            Some((1.0, 4.0))
+        );
     }
 
     #[test]

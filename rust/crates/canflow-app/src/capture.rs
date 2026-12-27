@@ -29,6 +29,8 @@ pub struct SeriesSlice {
     pub unit: String,
     pub samples: Vec<Sample>,
     pub bands: Vec<Band>,
+    /// True when `samples` are the raw frames in the current view.
+    pub raw: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -559,24 +561,47 @@ impl CaptureSession {
         let keys = self.active_keys();
         let mut series = Vec::new();
         for key in keys {
-            let points = self
+            let storage = key.storage_key();
+            let raw = self
                 .store
-                .plot_points(&key.storage_key(), view.start, view.end, 900)
+                .view_samples(&storage, view.start, view.end)
                 .unwrap_or_default();
+            // Keep every frame once the view is small enough to inspect them.
+            // Wider views stay on the decimated display bins.
+            let (samples, bands, raw_frames) = if !raw.is_empty() && raw.len() <= 4_000 {
+                (
+                    raw.into_iter()
+                        .map(|(t, value)| Sample { t, value })
+                        .collect(),
+                    Vec::new(),
+                    true,
+                )
+            } else {
+                let points = self
+                    .store
+                    .plot_points(&storage, view.start, view.end, 900)
+                    .unwrap_or_default();
+                (
+                    points
+                        .iter()
+                        .map(|point| Sample {
+                            t: point.timestamp,
+                            value: point.sample,
+                        })
+                        .collect(),
+                    bands_from(&points, view.end),
+                    false,
+                )
+            };
             series.push(SeriesSlice {
                 unit: self
                     .databases
                     .as_ref()
                     .map(|databases| databases.unit(&key))
                     .unwrap_or_default(),
-                samples: points
-                    .iter()
-                    .map(|point| Sample {
-                        t: point.timestamp,
-                        value: point.sample,
-                    })
-                    .collect(),
-                bands: bands_from(&points, view.end),
+                samples,
+                bands,
+                raw: raw_frames,
                 key,
             });
         }
