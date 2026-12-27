@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::Instant;
 
-use canflow_core::blf::{read_frame_tail, RecordedFrame};
+use canflow_core::blf::RecordedFrame;
 use canflow_core::replay::{Playback, ReplayPlan, Transport};
 use canflow_core::session::WindowId;
 use canflow_core::timeutil::format_playhead;
@@ -59,7 +59,6 @@ pub(crate) struct AnalysisWindow {
     time_relative: bool,
     raw_frames: Vec<RecordedFrame>,
     raw_note: String,
-    raw_load: u64,
     _slider: Subscription,
 }
 
@@ -124,7 +123,6 @@ impl AnalysisWindow {
             time_relative: false,
             raw_frames: Vec::new(),
             raw_note: String::new(),
-            raw_load: 0,
             _slider: slider_sub,
         };
         view.apply_launch(launch);
@@ -675,6 +673,9 @@ impl AnalysisWindow {
         if !self.using_capture() {
             return "等待导入".into();
         }
+        if self.session.needs_reimport() {
+            return "请重新导入".into();
+        }
         if self.session.is_running() {
             return "解码中".into();
         }
@@ -686,7 +687,9 @@ impl AnalysisWindow {
     }
 
     pub(crate) fn decode_progress(&self) -> String {
-        if self.session.is_running() && !self.session.note.is_empty() {
+        if (self.session.is_running() || self.session.needs_reimport())
+            && !self.session.note.is_empty()
+        {
             self.session.note.clone()
         } else if self.using_capture() {
             format!("{} 个 BLF", self.session.blf.len())
@@ -715,37 +718,23 @@ impl AnalysisWindow {
         }
     }
 
-    fn load_raw_frames(&mut self, cx: &mut Context<Self>) {
+    fn load_raw_frames(&mut self, _cx: &mut Context<Self>) {
         self.raw_frames.clear();
-        self.raw_load = self.raw_load.wrapping_add(1);
         if self.session.blf.is_empty() {
             self.raw_note = "请先导入 BLF".into();
             return;
         }
-        let token = self.raw_load;
-        let paths = self.session.blf.clone();
-        self.raw_note = "正在读取最近报文".into();
-        cx.spawn(async move |this, cx| {
-            let loaded = cx
-                .background_spawn(async move {
-                    read_frame_tail(&paths, 1000).map_err(|error| error.to_string())
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.raw_load != token || !this.show_raw {
-                    return;
-                }
-                match loaded {
-                    Ok(frames) => {
-                        this.raw_note = format!("最近 {} 条报文", frames.len());
-                        this.raw_frames = frames;
-                    }
-                    Err(error) => this.raw_note = error,
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        let frames = self.session.recent_frames(1000);
+        if frames.is_empty() {
+            self.raw_note = if self.session.note.is_empty() {
+                "没有可显示的报文".into()
+            } else {
+                self.session.note.clone()
+            };
+            return;
+        }
+        self.raw_note = format!("最近 {} 条报文", frames.len());
+        self.raw_frames = frames;
     }
 
     fn dbc_summary(&self) -> String {

@@ -1,19 +1,19 @@
-//! Decode selected signals from a BLF sequence into the sample store.
+//! Decode selected signals from imported frames into the sample store.
 //!
 //! [`decode_capture`] is the synchronous body. [`DecodeJob`] runs it on a
-//! background thread and can be stopped between containers and sample batches.
-//! Stop does not interrupt a single container inflate; that wait is the
-//! remaining gap for very large objects.
+//! background thread and can be stopped between files and sample batches.
+//! After import the caller supplies the replay plan and frames; decode does
+//! not open the BLF again.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use crate::blf::{self, ContainerIndex, IndexedRead};
+use crate::blf::RecordedFrame;
 use crate::dbc::DatabaseSet;
-use crate::error::Result;
-use crate::replay::{self, ReplayPlan};
+use crate::error::{Error, Result};
+use crate::replay::ReplayPlan;
 use crate::signal::SignalKey;
 use crate::store::SampleStore;
 
@@ -23,6 +23,10 @@ pub struct DecodeRequest {
     pub databases: DatabaseSet,
     pub signals: Vec<SignalKey>,
     pub store_path: PathBuf,
+    /// Replay plan from the import that produced [`Self::frames`].
+    pub plan: ReplayPlan,
+    /// Frames in [`ReplayPlan::files`] order. One `Arc` per file.
+    pub frames: Vec<Arc<Vec<RecordedFrame>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -41,9 +45,12 @@ pub struct DecodeProgress {
     pub plan: Option<ReplayPlan>,
 }
 
-/// Run the decode on the current thread. `stop` is polled between containers and batches.
+/// Run the decode on the current thread. `stop` is polled between files and batches.
 pub fn decode_capture(request: &DecodeRequest, stop: &AtomicBool) -> Result<DecodeReport> {
-    let plan = replay::prepare_sequence(&request.blf)?;
+    let plan = request.plan.clone();
+    if request.frames.len() != plan.files.len() {
+        return Err(Error::message("解码帧与回放计划不一致"));
+    }
     if request.signals.is_empty() {
         return Ok(DecodeReport {
             plan,
@@ -53,7 +60,7 @@ pub fn decode_capture(request: &DecodeRequest, stop: &AtomicBool) -> Result<Deco
     }
     let mut store = SampleStore::open(&request.store_path)?;
     let mut written = 0_u64;
-    for file in &plan.files {
+    for frames in &request.frames {
         if stop.load(Ordering::Relaxed) {
             return Ok(DecodeReport {
                 plan,
@@ -61,10 +68,8 @@ pub fn decode_capture(request: &DecodeRequest, stop: &AtomicBool) -> Result<Deco
                 cancelled: true,
             });
         }
-        let index = blf::index_containers(&file.path).ok();
         written += decode_file(
-            &file.path,
-            index.as_ref(),
+            frames,
             &request.databases,
             &request.signals,
             &mut store,
@@ -89,27 +94,26 @@ pub fn decode_capture(request: &DecodeRequest, stop: &AtomicBool) -> Result<Deco
 }
 
 fn decode_file(
-    path: &Path,
-    index: Option<&ContainerIndex>,
+    frames: &[RecordedFrame],
     databases: &DatabaseSet,
     signals: &[SignalKey],
     store: &mut SampleStore,
     stop: &AtomicBool,
 ) -> Result<u64> {
-    let frames = read_file_frames(path, index, stop)?;
-    if stop.load(Ordering::Relaxed) {
-        return Ok(0);
-    }
     let mut written = 0_u64;
     let mut batch = Vec::new();
-    for frame in &frames {
+    for frame in frames {
+        if stop.load(Ordering::Relaxed) {
+            if !batch.is_empty() {
+                store.write_samples(&batch)?;
+                written += batch.len() as u64;
+            }
+            return Ok(written);
+        }
         if batch.len() >= 4_000 {
             store.write_samples(&batch)?;
             written += batch.len() as u64;
             batch.clear();
-            if stop.load(Ordering::Relaxed) {
-                return Ok(written);
-            }
         }
         for (key, value) in databases.decode(frame, signals) {
             batch.push((key.storage_key(), frame.timestamp, value));
@@ -120,39 +124,6 @@ fn decode_file(
         written += batch.len() as u64;
     }
     Ok(written)
-}
-
-fn read_file_frames(
-    path: &Path,
-    index: Option<&ContainerIndex>,
-    stop: &AtomicBool,
-) -> Result<Vec<crate::blf::RecordedFrame>> {
-    let Some(index) = index.filter(|index| index.reliable && !index.entries.is_empty()) else {
-        return blf::read_frames(path);
-    };
-    let mut frames = Vec::new();
-    for entry in &index.entries {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        match index.read_range(path, entry.low, entry.high)? {
-            IndexedRead::Frames(chunk) => frames.extend(chunk),
-            IndexedRead::Incomplete => return blf::read_frames(path),
-        }
-    }
-    frames.sort_by(|left, right| {
-        left.timestamp
-            .total_cmp(&right.timestamp)
-            .then(left.id.cmp(&right.id))
-            .then(left.data.len().cmp(&right.data.len()))
-    });
-    frames.dedup_by(|left, right| {
-        left.timestamp == right.timestamp
-            && left.channel == right.channel
-            && left.id == right.id
-            && left.data == right.data
-    });
-    Ok(frames)
 }
 
 /// Background decode. Dropping the job asks it to stop and joins the thread.
@@ -314,11 +285,14 @@ BO_ 256 Engine: 8 ECU
             name: "EngineSpeed".into(),
         };
         let store_path = dir.join("samples.sqlite");
+        let loaded = crate::replay::load_sequence(&[blf.clone()]).unwrap();
         let request = DecodeRequest {
-            blf: vec![blf],
+            blf: vec![blf.clone()],
             databases,
             signals: vec![key.clone()],
             store_path: store_path.clone(),
+            plan: loaded.plan.clone(),
+            frames: loaded.frames_by_file(),
         };
         let report = decode_capture(&request, &AtomicBool::new(false)).unwrap();
         assert!(!report.cancelled);
@@ -334,6 +308,27 @@ BO_ 256 Engine: 8 ECU
             .unwrap()
             .unwrap();
         assert!((nearest.1 - 1000.0).abs() < 1e-6, "{}", nearest.1);
+
+        std::fs::remove_file(&blf).unwrap();
+        let second_store = dir.join("samples-again.sqlite");
+        let again = DecodeRequest {
+            store_path: second_store.clone(),
+            ..request.clone()
+        };
+        let second = decode_capture(&again, &AtomicBool::new(false)).unwrap();
+        assert_eq!(second.samples, 2);
+        let store = SampleStore::open(&second_store).unwrap();
+        let nearest = store
+            .nearest_sample(
+                &key.storage_key(),
+                second.plan.start().unwrap(),
+                0.0,
+                1.0e20,
+            )
+            .unwrap()
+            .unwrap();
+        assert!((nearest.1 - 1000.0).abs() < 1e-6, "{}", nearest.1);
+
         let job = DecodeJob::spawn(request);
         job.request_stop();
         drop(job);

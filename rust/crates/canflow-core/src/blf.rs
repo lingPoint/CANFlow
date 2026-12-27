@@ -8,6 +8,10 @@
 //! Building the index and reading a time range seek to each container; they do
 //! not keep the whole file in memory. A reused index is valid only while the
 //! file's length, inode, and timestamps still match.
+//!
+//! Import keeps the sequential read: [`read_signed_frames`] returns every
+//! CAN/CAN FD frame together with the file signature taken around that one
+//! open. A later length or mtime change means the cached frames are stale.
 
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -87,9 +91,54 @@ pub enum IndexedRead {
     Incomplete,
 }
 
+/// Frames from one sequential open, plus the signature of that file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignedFrames {
+    pub signature: FileSignature,
+    pub frames: Vec<RecordedFrame>,
+}
+
 pub fn read_frames(path: &Path) -> Result<Vec<RecordedFrame>> {
+    Ok(read_signed_frames(path)?.frames)
+}
+
+/// Sequential authoritative read used at import.
+///
+/// The file is opened once. The signature is captured before and after that
+/// open so a rewrite during the read is rejected.
+pub fn read_signed_frames(path: &Path) -> Result<SignedFrames> {
+    let before = file_signature(path)?;
     let file = BlfFile::open(path).map_err(display_error)?;
-    Ok(frames_from_file(&file))
+    let frames = frames_from_file(&file);
+    let after = file_signature(path)?;
+    if before != after {
+        return Err(Error::message(format!(
+            "{}: 读取过程中文件已变化",
+            path.display()
+        )));
+    }
+    Ok(SignedFrames {
+        signature: after,
+        frames,
+    })
+}
+
+/// Identity of `path` now: length, timestamps, and inode where the OS has one.
+pub fn file_signature(path: &Path) -> Result<FileSignature> {
+    file_signature_inner(path)
+}
+
+/// Cached frames stay valid while the file signature still matches.
+///
+/// Length or mtime change is enough to drop the cache. On Unix the same
+/// check also sees ctime and inode, so a same-sized rewrite that restores
+/// mtime still requires re-import. A missing file, or any other metadata
+/// error, is treated as a change.
+pub fn signature_still_current(path: &Path, cached: FileSignature) -> bool {
+    match file_signature(path) {
+        Ok(now) => now == cached,
+        Err(_) => false,
+    }
 }
 
 /// Keep only the last `limit` frames across `paths`, in file order.
@@ -520,7 +569,7 @@ fn inflate_container(object: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-fn file_signature(path: &Path) -> Result<FileSignature> {
+fn file_signature_inner(path: &Path) -> Result<FileSignature> {
     let meta = std::fs::metadata(path)?;
     #[cfg(unix)]
     {
@@ -799,6 +848,38 @@ mod tests {
             index.read_range(&path, 0.0, f64::MAX).unwrap(),
             IndexedRead::Incomplete
         ));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn signed_read_matches_frames_and_invalidates_on_rewrite() {
+        let path = temp_path("signed");
+        write_log_file(
+            &path,
+            start(),
+            &[FrameDraft {
+                offset_ns: 1_000_000_000,
+                channel: 0,
+                id: 0x10,
+                extended: false,
+                fd: false,
+                remote: false,
+                data: vec![1, 2, 3, 4],
+            }],
+            false,
+            None,
+        )
+        .unwrap();
+        let signed = read_signed_frames(&path).unwrap();
+        assert_eq!(signed.frames, read_frames(&path).unwrap());
+        assert_eq!(signed.signature, file_signature(&path).unwrap());
+        assert!(signature_still_current(&path, signed.signature));
+        let mut bytes = std::fs::read(&path).unwrap();
+        let flip = bytes.len() / 2;
+        bytes[flip] ^= 0x5a;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(!signature_still_current(&path, signed.signature));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

@@ -2,10 +2,15 @@
 //!
 //! Files play in capture-time order. Overlapping ranges are rejected. Gaps stay
 //! on the timeline. Nothing here writes a merged BLF.
+//!
+//! [`load_sequence`] is the import path: each file is read once, then the plan
+//! is built from those frames. [`prepare_sequence`] stays as a convenience that
+//! returns only the plan.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use crate::blf::{self, RecordedFrame};
+use crate::blf::{self, FileSignature, RecordedFrame};
 use crate::error::{Error, Result};
 use crate::signal::SignalKey;
 use crate::waveform::TimeRange;
@@ -267,9 +272,70 @@ pub fn inspect_file(path: &Path) -> Result<CaptureFile> {
     inspect_frames(path, &frames)
 }
 
-pub fn prepare_sequence(paths: &[PathBuf]) -> Result<ReplayPlan> {
+/// One imported file held for the analysis window.
+#[derive(Clone, Debug)]
+pub struct LoadedFile {
+    pub path: PathBuf,
+    pub signature: FileSignature,
+    pub frames: Arc<Vec<RecordedFrame>>,
+}
+
+/// File signatures, replay plan, and frames from one sequential import.
+#[derive(Clone, Debug)]
+pub struct LoadedCapture {
+    /// Same order as [`ReplayPlan::files`].
+    pub files: Vec<LoadedFile>,
+    pub plan: ReplayPlan,
+}
+
+impl LoadedCapture {
+    /// True while every source file still matches the imported signature.
+    pub fn still_current(&self) -> bool {
+        self.files
+            .iter()
+            .all(|file| blf::signature_still_current(&file.path, file.signature))
+    }
+
+    /// Last `limit` frames across the imported files, then sorted by timestamp.
+    ///
+    /// Matches [`blf::read_frame_tail`] without opening the BLF again. Only the
+    /// tail itself is cloned, so a large capture does not walk every frame.
+    pub fn frame_tail(&self, limit: usize) -> Vec<RecordedFrame> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut remaining = limit;
+        let mut slices = Vec::new();
+        for file in self.files.iter().rev() {
+            if remaining == 0 {
+                break;
+            }
+            let take = remaining.min(file.frames.len());
+            if take == 0 {
+                continue;
+            }
+            slices.push(&file.frames[file.frames.len() - take..]);
+            remaining -= take;
+        }
+        slices.reverse();
+        let mut frames: Vec<RecordedFrame> = slices.into_iter().flatten().cloned().collect();
+        frames.sort_by(|left, right| left.timestamp.total_cmp(&right.timestamp));
+        frames
+    }
+
+    pub fn frames_by_file(&self) -> Vec<Arc<Vec<RecordedFrame>>> {
+        self.files
+            .iter()
+            .map(|file| Arc::clone(&file.frames))
+            .collect()
+    }
+}
+
+/// Read each BLF once and build the replay plan from those frames.
+pub fn load_sequence(paths: &[PathBuf]) -> Result<LoadedCapture> {
     let mut seen = Vec::new();
     let mut files = Vec::new();
+    let mut loaded = Vec::new();
     let mut silence = Vec::new();
     for path in paths {
         let identity = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
@@ -277,15 +343,35 @@ pub fn prepare_sequence(paths: &[PathBuf]) -> Result<ReplayPlan> {
             continue;
         }
         seen.push(identity.clone());
-        let frames = blf::read_frames(&identity)?;
-        silence.extend(gaps_in_frames(&identity, &frames));
-        files.push(inspect_frames(&identity, &frames)?);
+        let signed = blf::read_signed_frames(&identity)?;
+        silence.extend(gaps_in_frames(&identity, &signed.frames));
+        files.push(inspect_frames(&identity, &signed.frames)?);
+        loaded.push(LoadedFile {
+            path: identity,
+            signature: signed.signature,
+            frames: Arc::new(signed.frames),
+        });
     }
     let mut plan = plan_replays(files)?;
     plan.gaps.extend(silence);
     plan.gaps
         .sort_by(|left, right| left.start.total_cmp(&right.start));
-    Ok(plan)
+    let mut ordered = Vec::with_capacity(plan.files.len());
+    for capture in &plan.files {
+        let index = loaded
+            .iter()
+            .position(|file| file.path == capture.path)
+            .ok_or_else(|| Error::message("回放计划与已读文件不一致"))?;
+        ordered.push(loaded.remove(index));
+    }
+    Ok(LoadedCapture {
+        files: ordered,
+        plan,
+    })
+}
+
+pub fn prepare_sequence(paths: &[PathBuf]) -> Result<ReplayPlan> {
+    Ok(load_sequence(paths)?.plan)
 }
 
 /// A capture is silent when consecutive frames jump farther than the bus cadence.
@@ -442,5 +528,85 @@ mod tests {
         assert!(second.signals.is_empty());
         playback.stop();
         assert_eq!(playback.transport, Transport::Stopped);
+    }
+
+    #[test]
+    fn load_sequence_orders_frames_with_the_plan() {
+        let dir = std::env::temp_dir().join(format!("canflow-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let early = dir.join("early.blf");
+        let late = dir.join("late.blf");
+        let stamp = crate::timeutil::CivilTime {
+            year: 2026,
+            month: 11,
+            day: 9,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            millis: 0,
+        };
+        crate::blf::write_log_file(
+            &early,
+            stamp,
+            &[crate::blf::FrameDraft {
+                offset_ns: 0,
+                channel: 0,
+                id: 1,
+                extended: false,
+                fd: false,
+                remote: false,
+                data: vec![1],
+            }],
+            false,
+            None,
+        )
+        .unwrap();
+        crate::blf::write_log_file(
+            &late,
+            stamp,
+            &[crate::blf::FrameDraft {
+                offset_ns: 10_000_000_000,
+                channel: 0,
+                id: 2,
+                extended: false,
+                fd: false,
+                remote: false,
+                data: vec![2],
+            }],
+            false,
+            None,
+        )
+        .unwrap();
+        let loaded = load_sequence(&[late.clone(), early.clone()]).unwrap();
+        assert_eq!(
+            loaded.plan.files[0].path,
+            std::fs::canonicalize(&early).unwrap()
+        );
+        assert_eq!(loaded.files[0].path, loaded.plan.files[0].path);
+        assert_eq!(loaded.files[1].frames[0].id, 2);
+        assert!(loaded.still_current());
+        let tail = loaded.frame_tail(1);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].id, 2);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        crate::blf::write_log_file(
+            &early,
+            stamp,
+            &[crate::blf::FrameDraft {
+                offset_ns: 0,
+                channel: 0,
+                id: 1,
+                extended: false,
+                fd: false,
+                remote: false,
+                data: vec![9, 9],
+            }],
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(!loaded.still_current());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
