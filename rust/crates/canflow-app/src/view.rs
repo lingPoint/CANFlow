@@ -1,5 +1,5 @@
-//! One analysis window. Multi-window rules live in `canflow_core::session`
-//! and are driven by the same shortcuts the product will keep.
+//! One analysis pane. The main window stacks these panes; multi-window
+//! rules live in `canflow_core::session`.
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use canflow_core::blf::RecordedFrame;
 use canflow_core::replay::{Playback, ReplayPlan, Transport};
+use canflow_core::session::WindowId;
 use canflow_core::timeutil::format_playhead;
 use canflow_core::waveform::{self, Gap, Sample, StoredBand, TimeRange};
 use gpui_kit::component::checkbox::Checkbox;
@@ -15,174 +16,21 @@ use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
-    menu::{DropdownMenu as _, PopupMenuItem},
-    separator::Separator,
-    status_bar::StatusBar,
     switch::Switch,
     tag::Tag,
-    toolbar::Toolbar,
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, ThemeMode, TitleBar,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, ThemeMode,
     WindowExt as _,
 };
 use gpui_kit::{
-    canvas, div, prelude::*, px, size, AnyWindowHandle, App, Bounds, Context, Entity, FocusHandle,
-    Global, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent, Styled,
-    Subscription, WeakEntity, Window, WindowBounds, WindowOptions,
+    canvas, div, prelude::*, px, App, Bounds, Context, Entity, FocusHandle, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, Render, ScrollEvent, Styled, Subscription, Window,
 };
 
 use crate::capture::{Band, CaptureSession};
 use crate::chrome;
 use crate::launch::Launch;
 use crate::tracks::{self, series_color, TimeLabels, AXIS_WIDTH, RIGHT_GUTTER};
-
-struct Shell {
-    count: usize,
-    next_window: usize,
-    views: Vec<WeakEntity<AnalysisWindow>>,
-}
-
-impl Global for Shell {}
-
-pub fn run(launch: Launch) {
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx: &mut App| {
-            gpui_kit::init(cx);
-            chrome::apply_startup_theme(cx);
-            cx.set_global(Shell {
-                count: 0,
-                next_window: 0,
-                views: Vec::new(),
-            });
-            open_analysis(cx, launch);
-            open_analysis(cx, Launch::default());
-            cx.activate(true);
-        });
-}
-
-fn open_analysis(cx: &mut App, launch: Launch) {
-    bump_shell(cx, 1);
-    let options = window_options(cx);
-    let open = gpui_kit::open_window(options, cx, move |window, cx| {
-        let view = cx.new(|cx| AnalysisWindow::new(window, cx, launch));
-        remember_window(cx, view.downgrade());
-        view
-    });
-    cx.spawn(async move |cx| {
-        if let Err(error) = open.await {
-            eprintln!("打开分析窗口失败：{error}");
-            cx.update(|cx| bump_shell(cx, -1));
-        }
-    })
-    .detach();
-}
-
-fn window_options(cx: &mut App) -> WindowOptions {
-    WindowOptions {
-        focus: true,
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(1100.0), px(720.0)),
-            cx,
-        ))),
-        ..TitleBar::window_options()
-    }
-}
-
-fn bump_shell(cx: &mut App, delta: isize) {
-    if cx.try_global::<Shell>().is_none() {
-        cx.set_global(Shell {
-            count: 0,
-            next_window: 0,
-            views: Vec::new(),
-        });
-    }
-    let shell = cx.global_mut::<Shell>();
-    if delta >= 0 {
-        shell.count += delta as usize;
-    } else {
-        shell.count = shell.count.saturating_sub((-delta) as usize);
-    }
-}
-
-fn next_window_id(cx: &mut App) -> usize {
-    if cx.try_global::<Shell>().is_none() {
-        cx.set_global(Shell {
-            count: 0,
-            next_window: 0,
-            views: Vec::new(),
-        });
-    }
-    let shell = cx.global_mut::<Shell>();
-    let id = shell.next_window;
-    shell.next_window += 1;
-    id
-}
-
-fn remember_window(cx: &mut App, view: WeakEntity<AnalysisWindow>) {
-    if cx.try_global::<Shell>().is_none() {
-        cx.set_global(Shell {
-            count: 0,
-            next_window: 0,
-            views: Vec::new(),
-        });
-    }
-    let shell = cx.global_mut::<Shell>();
-    shell.views.retain(|existing| existing.upgrade().is_some());
-    shell.views.push(view);
-}
-
-fn window_status(status: &str) -> bool {
-    status.starts_with("切换到下一个分析窗口")
-        || status.starts_with("已打开新的分析窗口")
-        || status.starts_with("已关闭一个分析窗口")
-        || status == "只有一个分析窗口"
-        || status == "至少保留一个分析窗口"
-        || status == "当前平台没有返回窗口列表"
-}
-
-fn refresh_closed_window_status(cx: &mut App) {
-    let remaining = shell_count(cx).max(1);
-    let views = cx
-        .try_global::<Shell>()
-        .map(|shell| shell.views.clone())
-        .unwrap_or_default();
-    for view in views {
-        let _ = view.update(cx, |window, cx| {
-            if window_status(&window.status) {
-                window.set_status(format!("已关闭一个分析窗口，当前 {remaining} 个。"));
-                cx.notify();
-            }
-        });
-    }
-}
-
-fn shell_count(cx: &App) -> usize {
-    cx.try_global::<Shell>()
-        .map(|shell| shell.count)
-        .unwrap_or(1)
-}
-
-fn live_windows(cx: &App) -> usize {
-    // Kit opens windows asynchronously, so the platform stack can lag behind
-    // the analysis windows this process has already asked to open.
-    let stacked = cx.window_stack().map(|stack| stack.len()).unwrap_or(0);
-    stacked.max(cx.windows().len()).max(shell_count(cx))
-}
-
-fn open_window_handles(cx: &App) -> Vec<AnyWindowHandle> {
-    let mut handles = cx.window_stack().unwrap_or_default();
-    for handle in cx.windows() {
-        if !handles
-            .iter()
-            .any(|existing| existing.window_id() == handle.window_id())
-        {
-            handles.push(handle);
-        }
-    }
-    handles
-}
 
 pub(crate) struct AnalysisWindow {
     focus: FocusHandle,
@@ -196,7 +44,7 @@ pub(crate) struct AnalysisWindow {
     measure_armed: bool,
     measures: [Option<f64>; 2],
     status: String,
-    focused_once: bool,
+    active: bool,
     last_tick: Instant,
     window_id: usize,
     plot_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -205,22 +53,22 @@ pub(crate) struct AnalysisWindow {
     drag_origin_view: TimeRange,
     drag_moved: bool,
     slider: Entity<SliderState>,
-    show_display: bool,
-    show_files: bool,
-    show_raw: bool,
+    pub(crate) show_display: bool,
+    pub(crate) show_files: bool,
+    pub(crate) show_raw: bool,
     time_relative: bool,
     raw_frames: Vec<RecordedFrame>,
     raw_note: String,
     _slider: Subscription,
-    _release: gpui_kit::Subscription,
 }
 
 impl AnalysisWindow {
-    fn new(window: &mut Window, cx: &mut Context<Self>, launch: Launch) -> Self {
-        let release = cx.on_release(|_this, cx| {
-            bump_shell(cx, -1);
-            refresh_closed_window_status(cx);
-        });
+    pub(crate) fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        launch: Launch,
+        window_id: WindowId,
+    ) -> Self {
         let playback = Playback::new(ReplayPlan {
             files: Vec::new(),
             gaps: Vec::new(),
@@ -260,9 +108,9 @@ impl AnalysisWindow {
             measure_armed: false,
             measures: [None, None],
             status: "离线回放。可从命令行打开：canflow --blf 记录.blf --dbc 0:数据库.dbc".into(),
-            focused_once: false,
+            active: false,
             last_tick: Instant::now(),
-            window_id: next_window_id(cx),
+            window_id: window_id.0 as usize,
             plot_bounds: Rc::new(Cell::new(None)),
             dragging_plot: false,
             drag_origin_x: 0.0,
@@ -276,7 +124,6 @@ impl AnalysisWindow {
             raw_frames: Vec::new(),
             raw_note: String::new(),
             _slider: slider_sub,
-            _release: release,
         };
         view.apply_launch(launch);
         view
@@ -307,6 +154,86 @@ impl AnalysisWindow {
             self.status = error;
         } else if !self.session.note.is_empty() {
             self.status = self.session.note.clone();
+        }
+    }
+
+    pub(crate) fn id(&self) -> usize {
+        self.window_id
+    }
+
+    pub(crate) fn status_line(&self) -> &str {
+        &self.status
+    }
+
+    pub(crate) fn set_active(&mut self, active: bool) {
+        self.active = active;
+    }
+
+    pub(crate) fn is_playing(&self) -> bool {
+        matches!(self.playback.transport, Transport::Playing { .. })
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        matches!(self.playback.transport, Transport::Paused { .. })
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        matches!(self.playback.transport, Transport::Stopped)
+    }
+
+    pub(crate) fn has_capture(&self) -> bool {
+        self.using_capture()
+    }
+
+    pub(crate) fn decoding(&self) -> bool {
+        self.session.is_running()
+    }
+
+    pub(crate) fn playhead_reading(&self) -> Option<f64> {
+        waveform::value_at(
+            self.focused_samples(),
+            &self.focused_gaps(),
+            self.playhead(),
+        )
+    }
+
+    pub(crate) fn start_replay(&mut self) {
+        if !self.is_playing() {
+            self.toggle_play();
+        }
+    }
+
+    pub(crate) fn pause_replay(&mut self) {
+        if self.is_playing() {
+            self.toggle_play();
+        }
+    }
+
+    pub(crate) fn stop_replay(&mut self) {
+        self.session.stop_decode();
+        self.playback.stop();
+        self.playback.seek(self.domain().start);
+        self.set_status("已停止");
+    }
+
+    pub(crate) fn toggle_files(&mut self) {
+        self.show_files = !self.show_files;
+        self.show_display = false;
+        self.show_raw = false;
+    }
+
+    pub(crate) fn toggle_display(&mut self) {
+        self.show_display = !self.show_display;
+        self.show_files = false;
+        self.show_raw = false;
+    }
+
+    pub(crate) fn toggle_raw(&mut self, cx: &mut Context<Self>) {
+        self.show_raw = !self.show_raw;
+        self.show_display = false;
+        self.show_files = false;
+        if self.show_raw {
+            self.load_raw_frames(cx);
         }
     }
 
@@ -376,7 +303,7 @@ impl AnalysisWindow {
         }
     }
 
-    fn set_status(&mut self, text: impl Into<String>) {
+    pub(crate) fn set_status(&mut self, text: impl Into<String>) {
         self.status = text.into();
     }
 
@@ -436,7 +363,12 @@ impl AnalysisWindow {
         self.status = text;
     }
 
-    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if window.has_active_dialog(cx) {
             return;
         }
@@ -444,21 +376,10 @@ impl AnalysisWindow {
         let key = key.as_str();
         let modifiers = event.keystroke.modifiers;
         let ctrl = modifiers.control || modifiers.platform;
-        if ctrl && modifiers.shift && key == "n" {
-            open_analysis(cx, Launch::default());
-            self.set_status(format!(
-                "已打开新的分析窗口，当前 {} 个。",
-                live_windows(cx)
-            ));
-        } else if ctrl && !modifiers.shift && key == "w" {
-            if live_windows(cx) <= 1 {
-                self.set_status("至少保留一个分析窗口");
-            } else {
-                window.remove_window();
-            }
-        } else if ctrl && key == "tab" {
-            self.cycle_window(window, cx);
-        } else if key == "left" || key == "right" {
+        if ctrl {
+            return;
+        }
+        if key == "left" || key == "right" {
             self.step_playhead(if key == "right" { 1 } else { -1 });
         } else if key == "space" {
             self.toggle_play();
@@ -473,8 +394,11 @@ impl AnalysisWindow {
             }
             self.view = self.domain();
             self.describe_playhead();
+        } else {
+            return;
         }
         cx.notify();
+        cx.stop_propagation();
     }
 
     fn step_playhead(&mut self, direction: i32) {
@@ -688,35 +612,7 @@ impl AnalysisWindow {
         Some(fraction.clamp(0.0, 1.0))
     }
 
-    fn cycle_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let stack = open_window_handles(cx);
-        if stack.is_empty() {
-            self.set_status("当前平台没有返回窗口列表");
-            return;
-        }
-        if stack.len() < 2 {
-            if live_windows(cx) > stack.len() {
-                self.set_status("新的分析窗口还在打开");
-            } else {
-                self.set_status("只有一个分析窗口");
-            }
-            return;
-        }
-        let current = window.window_handle();
-        let index = stack
-            .iter()
-            .position(|handle| handle.window_id() == current.window_id())
-            .unwrap_or(0);
-        let next = stack[(index + 1) % stack.len()];
-        let _ = next.update(cx, |_view, next_window, _cx| next_window.activate_window());
-        self.set_status(format!(
-            "切换到下一个分析窗口（{} / {}）",
-            index + 1,
-            stack.len()
-        ));
-    }
-
-    fn pick_blf(&mut self) {
+    pub(crate) fn pick_blf(&mut self) {
         let Some(files) = rfd::FileDialog::new()
             .set_title("导入 BLF")
             .add_filter("BLF", &["blf"])
@@ -729,7 +625,7 @@ impl AnalysisWindow {
         self.adopt_plan();
     }
 
-    fn pick_project(&mut self) {
+    pub(crate) fn pick_project(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .set_title("打开项目")
             .add_filter("CANFlow 项目", &["json"])
@@ -742,7 +638,7 @@ impl AnalysisWindow {
         self.adopt_plan();
     }
 
-    fn save_project(&mut self) {
+    pub(crate) fn save_project(&mut self) {
         if let Some(path) = self.session.project_path.clone() {
             let result = self.session.save_project(&path);
             self.note_result(result);
@@ -751,7 +647,7 @@ impl AnalysisWindow {
         self.save_project_as();
     }
 
-    fn save_project_as(&mut self) {
+    pub(crate) fn save_project_as(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .set_title("保存项目")
             .set_file_name("project.canflow.json")
@@ -773,7 +669,7 @@ impl AnalysisWindow {
         }
     }
 
-    fn current_step(&self) -> String {
+    pub(crate) fn current_step(&self) -> String {
         if !self.using_capture() {
             return "等待导入".into();
         }
@@ -790,7 +686,7 @@ impl AnalysisWindow {
         }
     }
 
-    fn decode_progress(&self) -> String {
+    pub(crate) fn decode_progress(&self) -> String {
         if (self.session.is_running() || self.session.needs_reimport())
             && !self.session.note.is_empty()
         {
@@ -802,25 +698,17 @@ impl AnalysisWindow {
         }
     }
 
-    fn cursor_reading(&self, reading: Option<f64>) -> String {
+    pub(crate) fn cursor_reading(&self, reading: Option<f64>) -> String {
         let value = match reading {
             Some(value) => format!("{value:.1} {}", self.focused_unit()),
             None => "空档".into(),
         };
         format!(
             "窗口 {}：游标 {} · {} {value}",
-            self.window_id + 1,
+            self.window_id,
             self.format_time(self.playhead()),
             self.signal_name(self.focused)
         )
-    }
-
-    fn close_analysis_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if live_windows(cx) <= 1 {
-            self.set_status("至少保留一个分析窗口");
-        } else {
-            window.remove_window();
-        }
     }
 
     fn time_labels(&self) -> TimeLabels {
@@ -877,10 +765,6 @@ fn ensure_suffix(path: std::path::PathBuf, suffix: &str) -> std::path::PathBuf {
 
 impl Render for AnalysisWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.focused_once {
-            self.focused_once = true;
-            window.focus(&self.focus, cx);
-        }
         let playing = matches!(self.playback.transport, Transport::Playing { .. });
         if self.session.poll() {
             self.session.invalidate();
@@ -913,7 +797,6 @@ impl Render for AnalysisWindow {
 
         self.sync_slider(window, cx);
         let playhead = self.playhead();
-        let reading = waveform::value_at(self.focused_samples(), &self.focused_gaps(), playhead);
         let tracks = self.track_stack(cx);
         let overview = self.overview_bar(cx);
         let body = if !self.using_capture() {
@@ -928,7 +811,7 @@ impl Render for AnalysisWindow {
                 .text_color(cx.theme().muted_foreground)
                 .child("导入 BLF 后，再为通道指定 DBC，然后添加信号。")
                 .child(
-                    Button::new("empty-import-blf")
+                    Button::new(("empty-import-blf", self.window_id))
                         .primary()
                         .label("导入 BLF")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -945,7 +828,7 @@ impl Render for AnalysisWindow {
                 "为通道指定 DBC，然后添加信号。"
             };
             let action = if configured {
-                Button::new("empty-add-signal")
+                Button::new(("empty-add-signal", self.window_id))
                     .primary()
                     .label("添加信号")
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -953,7 +836,7 @@ impl Render for AnalysisWindow {
                         cx.notify();
                     }))
             } else {
-                Button::new("empty-config-dbc")
+                Button::new(("empty-config-dbc", self.window_id))
                     .primary()
                     .label("配置 DBC")
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -997,8 +880,13 @@ impl Render for AnalysisWindow {
                 .into_any_element()
         };
 
+        let border = if self.active {
+            cx.theme().primary
+        } else {
+            cx.theme().border
+        };
         div()
-            .id("analysis")
+            .id(("analysis", self.window_id))
             .track_focus(&self.focus)
             .size_full()
             .flex()
@@ -1007,28 +895,17 @@ impl Render for AnalysisWindow {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .text_size(px(13.0))
+            .border_1()
+            .border_color(border)
+            .rounded(cx.theme().radius)
+            .overflow_hidden()
             .on_key_down(
                 cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     this.on_key(event, window, cx)
                 }),
             )
-            .child(self.title_bar(cx))
-            .child(self.command_bar(cx))
-            .child(
-                div()
-                    .flex_1()
-                    .m(px(8.0))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded(cx.theme().radius)
-                    .bg(cx.theme().background)
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .child(self.analysis_header(cx))
-                    .child(body),
-            )
-            .child(self.status_bar(reading))
+            .child(self.analysis_header(cx))
+            .child(body)
             .when(self.show_display, |this| this.child(self.display_panel(cx)))
             .when(self.show_files, |this| this.child(self.files_panel(cx)))
             .when(self.show_raw, |this| this.child(self.raw_panel(cx)))
@@ -1036,217 +913,6 @@ impl Render for AnalysisWindow {
 }
 
 impl AnalysisWindow {
-    fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = cx.entity();
-        let windows = live_windows(cx);
-        TitleBar::new().child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .w_full()
-                .child(div().text_size(px(13.0)).child("CANFlow Rust"))
-                .child(
-                    Button::new("new-window")
-                        .ghost()
-                        .label("新增窗口")
-                        .tooltip("Ctrl+Shift+N")
-                        .on_click(cx.listener(|_, _, _, cx| {
-                            open_analysis(cx, Launch::default());
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("close-window")
-                        .ghost()
-                        .label("关闭窗口")
-                        .tooltip("Ctrl+W")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.close_analysis_window(window, cx);
-                            cx.notify();
-                        })),
-                )
-                .child(Separator::vertical().h(px(16.0)))
-                .child(
-                    Button::new("project-menu")
-                        .ghost()
-                        .label("项目")
-                        .dropdown_caret(true)
-                        .dropdown_menu({
-                            let view = view.clone();
-                            move |menu, _, _| {
-                                menu.accessibility_label("项目")
-                                    .item(PopupMenuItem::new("打开").on_click({
-                                        let view = view.clone();
-                                        move |_, _, cx| {
-                                            let _ = view.update(cx, |this, cx| {
-                                                this.pick_project();
-                                                cx.notify();
-                                            });
-                                        }
-                                    }))
-                                    .item(PopupMenuItem::new("另存为").on_click({
-                                        let view = view.clone();
-                                        move |_, _, cx| {
-                                            let _ = view.update(cx, |this, cx| {
-                                                this.save_project_as();
-                                                cx.notify();
-                                            });
-                                        }
-                                    }))
-                            }
-                        }),
-                )
-                .child(
-                    Button::new("save-project")
-                        .ghost()
-                        .label("保存项目")
-                        .tooltip("保存当前窗口的 DBC 映射和信号选择")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.save_project();
-                            cx.notify();
-                        })),
-                )
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!("{windows} 个分析窗口")),
-                ),
-        )
-    }
-
-    fn command_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let playing = matches!(self.playback.transport, Transport::Playing { .. });
-        let paused = matches!(self.playback.transport, Transport::Paused { .. });
-        let stopped = matches!(self.playback.transport, Transport::Stopped);
-        let can_play = !playing;
-        let can_pause = playing;
-        let can_stop = playing || paused || self.session.is_running();
-        Toolbar::new("analysis-toolbar")
-            .w_full()
-            .px(px(8.0))
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().background)
-            .child(
-                Button::new("import-blf")
-                    .label("导入 BLF")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.pick_blf();
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("file-manager")
-                    .label("文件管理")
-                    .selected(self.show_files)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_files = !this.show_files;
-                        this.show_display = false;
-                        this.show_raw = false;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("config-dbc")
-                    .label("配置 DBC")
-                    .tooltip("为当前分析窗口的 CAN 通道指定 DBC")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_mapping(window, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("add-signal")
-                    .label("添加信号")
-                    .tooltip("勾选后立即显示。可按信号名或报文 ID 搜索。")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_signals(window, cx);
-                        cx.notify();
-                    })),
-            )
-            .content(Separator::vertical().h(px(16.0)))
-            .child(
-                Button::new("start-replay")
-                    .label("开始回放")
-                    .disabled(!can_play)
-                    .tooltip(if can_play {
-                        "从当前时刻开始回放"
-                    } else {
-                        "正在回放"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !matches!(this.playback.transport, Transport::Playing { .. }) {
-                            this.toggle_play();
-                        }
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("pause-replay")
-                    .label("暂停")
-                    .disabled(!can_pause)
-                    .tooltip(if can_pause {
-                        "暂停回放"
-                    } else {
-                        "当前未在回放"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if matches!(this.playback.transport, Transport::Playing { .. }) {
-                            this.toggle_play();
-                        }
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("stop-replay")
-                    .label("停止")
-                    .disabled(!can_stop && stopped)
-                    .tooltip("停止当前窗口的解码或回放")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.session.stop_decode();
-                        this.playback.stop();
-                        this.playback.seek(this.domain().start);
-                        this.set_status("已停止");
-                        cx.notify();
-                    })),
-            )
-            .content(Separator::vertical().h(px(16.0)))
-            .child(
-                Button::new("display-settings")
-                    .label("显示设置")
-                    .selected(self.show_display)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_display = !this.show_display;
-                        this.show_files = false;
-                        this.show_raw = false;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("raw-frames")
-                    .label("原始报文")
-                    .selected(self.show_raw)
-                    .disabled(!self.using_capture())
-                    .tooltip(if self.using_capture() {
-                        "查看最近 1000 条报文"
-                    } else {
-                        "请先导入 BLF"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_raw = !this.show_raw;
-                        this.show_display = false;
-                        this.show_files = false;
-                        if this.show_raw {
-                            this.load_raw_frames(cx);
-                        }
-                        cx.notify();
-                    })),
-            )
-    }
-
     fn analysis_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tag = if !self.using_capture() {
             Tag::secondary().small().child("等待导入")
@@ -1267,7 +933,11 @@ impl AnalysisWindow {
             .child(
                 div()
                     .text_size(px(13.0))
-                    .child(format!("分析窗口 {}", self.window_id + 1)),
+                    .child(if self.active {
+                        format!("分析窗口 {} · 当前", self.window_id)
+                    } else {
+                        format!("分析窗口 {}", self.window_id)
+                    }),
             )
             .child(tag)
             .child(
@@ -1284,7 +954,7 @@ impl AnalysisWindow {
             )
             .child(div().flex_1())
             .child(
-                Button::new("fit-x")
+                Button::new(("fit-x", self.window_id))
                     .ghost()
                     .small()
                     .label("水平适配")
@@ -1295,7 +965,7 @@ impl AnalysisWindow {
                     })),
             )
             .child(
-                Button::new("fit-y")
+                Button::new(("fit-y", self.window_id))
                     .ghost()
                     .small()
                     .label("垂直适配")
@@ -1306,7 +976,7 @@ impl AnalysisWindow {
                     })),
             )
             .child(
-                Button::new("measure")
+                Button::new(("measure", self.window_id))
                     .ghost()
                     .small()
                     .label(if self.measure_armed {
@@ -1324,7 +994,7 @@ impl AnalysisWindow {
                     })),
             )
             .child(
-                Button::new("clear-marks")
+                Button::new(("clear-marks", self.window_id))
                     .ghost()
                     .small()
                     .label("清除标记")
@@ -1390,7 +1060,7 @@ impl AnalysisWindow {
             let active = index == self.focused;
             list = list.child(
                 div()
-                    .id(("signal-row", index))
+                    .id(("signal-row", self.window_id * 10_000 + index))
                     .flex()
                     .items_center()
                     .gap(px(8.0))
@@ -1645,17 +1315,10 @@ impl AnalysisWindow {
             .child(Slider::new(&self.slider).accessibility_label("可见时间范围"))
     }
 
-    fn status_bar(&self, reading: Option<f64>) -> impl IntoElement {
-        StatusBar::new()
-            .left(self.current_step())
-            .child(self.cursor_reading(reading))
-            .right(self.decode_progress())
-    }
-
     fn overlay_card(cx: &App) -> gpui_kit::Div {
         div()
             .absolute()
-            .top(px(84.0))
+            .top(px(8.0))
             .right(px(16.0))
             .w(px(420.0))
             .max_h(px(420.0))
@@ -1674,10 +1337,10 @@ impl AnalysisWindow {
     fn display_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let dark = cx.theme().is_dark();
         Self::overlay_card(cx)
-            .id("display-settings-panel")
+            .id(("display-settings-panel", self.window_id))
             .child(div().text_size(px(14.0)).child("显示设置"))
             .child(
-                Switch::new("theme-dark")
+                Switch::new(("theme-dark", self.window_id))
                     .label("深色")
                     .checked(dark)
                     .on_change(cx.listener(|this, checked, _, cx| {
@@ -1696,7 +1359,7 @@ impl AnalysisWindow {
                     })),
             )
             .child(
-                Switch::new("time-relative")
+                Switch::new(("time-relative", self.window_id))
                     .label("相对时间")
                     .checked(self.time_relative)
                     .on_change(cx.listener(|this, checked, _, cx| {
@@ -1706,7 +1369,7 @@ impl AnalysisWindow {
                     })),
             )
             .child(
-                Switch::new("min-max")
+                Switch::new(("min-max", self.window_id))
                     .label("最小–最大")
                     .checked(self.show_band)
                     .on_change(cx.listener(|this, checked, _, cx| {
@@ -1715,7 +1378,7 @@ impl AnalysisWindow {
                     })),
             )
             .child(
-                Button::new("close-display")
+                Button::new(("close-display", self.window_id))
                     .ghost()
                     .small()
                     .label("关闭")
@@ -1738,14 +1401,14 @@ impl AnalysisWindow {
             for (index, path) in self.session.blf.iter().enumerate() {
                 list = list.child(
                     div()
-                        .id(("blf-file", index))
+                        .id(("blf-file", self.window_id * 10_000 + index))
                         .text_size(px(12.0))
                         .child(path.display().to_string()),
                 );
             }
         }
         Self::overlay_card(cx)
-            .id("file-manager-panel")
+            .id(("file-manager-panel", self.window_id))
             .child(div().text_size(px(14.0)).child("文件管理"))
             .child(
                 div()
@@ -1759,7 +1422,7 @@ impl AnalysisWindow {
                     .flex()
                     .gap(px(6.0))
                     .child(
-                        Button::new("files-import")
+                        Button::new(("files-import", self.window_id))
                             .small()
                             .label("导入 BLF")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1768,7 +1431,7 @@ impl AnalysisWindow {
                             })),
                     )
                     .child(
-                        Button::new("close-files")
+                        Button::new(("close-files", self.window_id))
                             .ghost()
                             .small()
                             .label("关闭")
@@ -1782,7 +1445,7 @@ impl AnalysisWindow {
 
     fn raw_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = div()
-            .id("raw-frame-list")
+            .id(("raw-frame-list", self.window_id))
             .flex_1()
             .overflow_y_scroll()
             .flex()
@@ -1803,7 +1466,7 @@ impl AnalysisWindow {
                 .join(" ");
             list = list.child(
                 div()
-                    .id(("raw-frame", index))
+                    .id(("raw-frame", self.window_id * 10_000 + index))
                     .text_size(px(11.0))
                     .child(format!(
                         "{}  ch{}  {id}  {kind}  {data}",
@@ -1813,7 +1476,7 @@ impl AnalysisWindow {
             );
         }
         Self::overlay_card(cx)
-            .id("raw-frames-panel")
+            .id(("raw-frames-panel", self.window_id))
             .w(px(560.0))
             .child(div().text_size(px(14.0)).child("原始报文"))
             .child(
@@ -1824,7 +1487,7 @@ impl AnalysisWindow {
             )
             .child(list)
             .child(
-                Button::new("close-raw")
+                Button::new(("close-raw", self.window_id))
                     .ghost()
                     .small()
                     .label("关闭")
