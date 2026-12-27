@@ -432,7 +432,8 @@ impl AnalysisWindow {
         if span <= 0.0 {
             0.0
         } else {
-            (span / 40.0).clamp(0.05, 30.0).min(span)
+            // One millisecond is short enough to separate ordinary CAN frames.
+            0.001_f64.min(span)
         }
     }
 
@@ -580,6 +581,23 @@ impl AnalysisWindow {
         (0..self.signal_count())
             .filter(|index| self.signal_visible(*index))
             .collect()
+    }
+
+    fn hover_book(&self, cx: &App) -> tracks::HoverBook {
+        let series = self
+            .visible_indices()
+            .into_iter()
+            .map(|index| tracks::HoverSeries {
+                name: self.signal_name(index).into(),
+                unit: self.signal_unit(index).into(),
+                color: series_color(index, cx),
+                samples: Rc::new(self.signal_samples(index).to_vec()),
+            })
+            .collect();
+        tracks::HoverBook {
+            series: Rc::new(series),
+            gaps: Rc::new(self.focused_gaps()),
+        }
     }
 
     fn plot_width(&self) -> f32 {
@@ -829,7 +847,7 @@ impl Render for AnalysisWindow {
         self.sync_slider(window, cx);
         let playhead = self.playhead();
         let tracks = self.track_stack(cx);
-        let overview = self.overview_bar(cx);
+        let slider = self.time_slider();
         let body = if !self.using_capture() {
             div()
                 .flex_1()
@@ -908,7 +926,7 @@ impl Render for AnalysisWindow {
                                 .flex()
                                 .flex_col()
                                 .child(tracks)
-                                .child(overview)
+                                .child(slider)
                                 .into_any_element(),
                         ),
                 )
@@ -1322,6 +1340,7 @@ impl AnalysisWindow {
             );
         }
         let last = visible.len() - 1;
+        let hover = self.hover_book(cx);
         for (row, index) in visible.into_iter().enumerate() {
             let bands = self.signal_bands(index);
             stack = stack.child(div().flex_1().min_h(px(72.0)).child(tracks::track_row(
@@ -1340,6 +1359,7 @@ impl AnalysisWindow {
                 true,
                 muted,
                 self.time_labels(),
+                Some(hover.clone()),
             )));
         }
         let theme = cx.theme();
@@ -1352,52 +1372,10 @@ impl AnalysisWindow {
         ))
     }
 
-    fn overview_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let gaps = self.focused_gaps();
-        let domain = self.domain();
-        let focused = self.focused.min(self.signal_count().saturating_sub(1));
-        let samples = if self.using_capture() && !self.session.overview.is_empty() {
-            self.session.overview.as_slice()
-        } else {
-            self.signal_samples(focused)
-        };
-        let color = series_color(focused, cx);
+    fn time_slider(&self) -> impl IntoElement {
         div()
             .px(px(12.0))
             .pb(px(8.0))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("全程"),
-                    )
-                    .child(div().flex_1().h(px(36.0)).child(tracks::overview_chart(
-                        self.window_id,
-                        samples,
-                        &gaps,
-                        domain,
-                        self.plot_width(),
-                        &self.signal_unit(focused),
-                        &self.signal_name(focused),
-                        color,
-                        cx.theme().muted,
-                        self.time_labels(),
-                    )))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(self.format_time(self.playhead())),
-                    ),
-            )
             .child(Slider::new(&self.slider).accessibility_label("可见时间范围"))
     }
 

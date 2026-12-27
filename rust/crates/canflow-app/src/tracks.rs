@@ -3,10 +3,12 @@
 //! Sampling, buckets and gaps stay in `canflow_core::waveform`. This module
 //! only turns those slots into Kit charts.
 
+use std::rc::Rc;
+
 use canflow_core::timeutil::format_chart_time;
 use canflow_core::waveform::{
-    axis_span_with_bands, chart_slots, chart_spans_with_bands, ChartSlot, Gap, Sample, StoredBand,
-    TimeRange,
+    self, axis_span_with_bands, chart_slots, chart_spans_with_bands, ChartSlot, Gap, Sample,
+    StoredBand, TimeRange,
 };
 use gpui_kit::component::chart::LineChart;
 use gpui_kit::component::plot::AxisLabelPlacement;
@@ -38,9 +40,64 @@ impl TimeLabels {
 
 #[derive(Clone)]
 pub struct PlotPoint {
+    pub t: f64,
     pub label: SharedString,
     pub value: f64,
     pub time_label: SharedString,
+}
+
+/// One visible signal the hover tooltip reads at the cursor time.
+#[derive(Clone)]
+pub struct HoverSeries {
+    pub name: SharedString,
+    pub unit: SharedString,
+    pub color: Hsla,
+    pub samples: Rc<Vec<Sample>>,
+}
+
+/// Signals checked as shown, plus the capture gaps shared by every track.
+#[derive(Clone)]
+pub struct HoverBook {
+    pub series: Rc<Vec<HoverSeries>>,
+    pub gaps: Rc<Vec<Gap>>,
+}
+
+/// Step value of one signal at `timestamp`, matching the track readout.
+pub fn hover_reading(samples: &[Sample], gaps: &[Gap], timestamp: f64, unit: &str) -> String {
+    match waveform::value_at(samples, gaps, timestamp) {
+        Some(value) if unit.is_empty() => format!("{value:.2}"),
+        Some(value) => format!("{value:.2} {unit}"),
+        None => "空档".into(),
+    }
+}
+
+fn hover_tooltip(point: &PlotPoint, book: &HoverBook, cx: &App) -> gpui_kit::Div {
+    let theme = cx.theme();
+    let mut tip = div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .max_h(px(280.0))
+        .child(div().child(point.time_label.clone()));
+    for series in book.series.iter() {
+        let reading = hover_reading(&series.samples, &book.gaps, point.t, &series.unit);
+        tip = tip.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .w(px(8.0))
+                        .h(px(8.0))
+                        .rounded(px(2.0))
+                        .bg(series.color),
+                )
+                .child(div().child(series.name.clone()))
+                .child(div().text_color(theme.muted_foreground).child(reading)),
+        );
+    }
+    tip
 }
 
 fn chart_id(
@@ -75,6 +132,7 @@ pub fn points_for(slots: &[ChartSlot], span: f64, labels: TimeLabels) -> Vec<Plo
     slots
         .iter()
         .map(|slot| PlotPoint {
+            t: slot.t,
             label: labels.text(slot.t, span),
             value: slot.value,
             time_label: labels.text(slot.t, span),
@@ -97,6 +155,7 @@ pub fn track_chart(
     y_axis: bool,
     interactive: bool,
     x_ticks: usize,
+    hover: Option<HoverBook>,
 ) -> LineChart<PlotPoint, SharedString, f64> {
     let unit_for_ticks = unit.clone();
     let unit_for_tip = unit.clone();
@@ -113,9 +172,14 @@ pub fn track_chart(
         .x_axis(x_axis)
         .interactive(interactive)
         .name(name)
-        .tooltip_title(|point| point.time_label.clone())
-        .tooltip_value(move |_, value| format!("{value:.2} {unit_for_tip}").into())
         .y_tick_format(move |value| format!("{value:.1} {unit_for_ticks}"));
+    if let Some(book) = hover {
+        chart = chart.tooltip_content(move |point, _, cx| hover_tooltip(point, &book, cx));
+    } else {
+        chart = chart
+            .tooltip_title(|point| point.time_label.clone())
+            .tooltip_value(move |_, value| format!("{value:.2} {unit_for_tip}").into());
+    }
     if x_axis {
         chart = chart.x_tick_count(x_ticks);
     }
@@ -145,6 +209,7 @@ fn axis_chart(
         true,
         false,
         2,
+        None,
     )
 }
 
@@ -164,6 +229,7 @@ pub fn track_row(
     show_y_axis: bool,
     muted: Hsla,
     labels: TimeLabels,
+    hover: Option<HoverBook>,
 ) -> gpui_kit::Div {
     let plot_width = if show_y_axis {
         (width_px - AXIS_WIDTH - RIGHT_GUTTER).max(32.0)
@@ -212,11 +278,13 @@ pub fn track_row(
         .unwrap_or_else(|| {
             vec![
                 PlotPoint {
+                    t: view.start,
                     label: labels.text(view.start, view.span()),
                     value: low,
                     time_label: labels.text(view.start, view.span()),
                 },
                 PlotPoint {
+                    t: view.end,
                     label: labels.text(view.end, view.span()),
                     value: high,
                     time_label: labels.text(view.end, view.span()),
@@ -245,6 +313,7 @@ pub fn track_row(
                         false,
                         false,
                         2,
+                        None,
                     ),
                 )));
                 stack = stack.child(div().absolute().inset_0().child(div().size_full().child(
@@ -259,6 +328,7 @@ pub fn track_row(
                         false,
                         false,
                         2,
+                        None,
                     ),
                 )));
             }
@@ -273,6 +343,7 @@ pub fn track_row(
                 false,
                 true,
                 x_ticks_for(piece_width),
+                hover.clone(),
             )));
             cell = cell.child(stack);
         } else {
@@ -296,8 +367,7 @@ pub fn track_row(
             )),
         ));
     }
-    row.child(plots)
-        .child(div().w(px(RIGHT_GUTTER)).h_full())
+    row.child(plots).child(div().w(px(RIGHT_GUTTER)).h_full())
 }
 
 pub fn cursor_overlay(
@@ -364,35 +434,21 @@ fn paint_cursor(
     }
 }
 
-pub fn overview_chart(
-    window_id: usize,
-    samples: &[Sample],
-    gaps: &[Gap],
-    domain: TimeRange,
-    width_px: f32,
-    unit: &str,
-    name: &str,
-    color: Hsla,
-    muted: Hsla,
-    labels: TimeLabels,
-) -> gpui_kit::Div {
-    let mut row = div().flex().size_full();
-    row = row.child(div().w(px(AXIS_WIDTH)).h_full());
-    row.child(div().flex_1().h_full().child(track_row(
-        window_id,
-        usize::MAX,
-        samples,
-        gaps,
-        &[],
-        domain,
-        (width_px - AXIS_WIDTH).max(32.0),
-        unit,
-        name,
-        color,
-        false,
-        false,
-        false,
-        muted,
-        labels,
-    )))
+#[cfg(test)]
+mod tests {
+    use super::hover_reading;
+    use canflow_core::waveform::{Gap, Sample};
+
+    #[test]
+    fn hover_reading_holds_the_step_and_marks_a_gap() {
+        let samples = [Sample { t: 1.0, value: 2.0 }, Sample { t: 2.0, value: 4.5 }];
+        let gaps = [Gap {
+            start: 3.0,
+            end: 4.0,
+        }];
+        assert_eq!(hover_reading(&samples, &gaps, 1.5, "null"), "2.00 null");
+        assert_eq!(hover_reading(&samples, &gaps, 2.5, ""), "4.50");
+        assert_eq!(hover_reading(&samples, &gaps, 3.2, "null"), "空档");
+        assert_eq!(hover_reading(&samples, &gaps, 0.5, "Unitless"), "空档");
+    }
 }

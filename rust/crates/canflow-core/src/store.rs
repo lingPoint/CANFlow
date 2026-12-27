@@ -162,15 +162,19 @@ impl SampleStore {
         if let Some((origin, step)) = inner.overview {
             if width >= step {
                 let data = inner.signals.get(signal);
-                return Ok(overview_points(
-                    data, start, end, max_bins, origin, step,
-                ));
+                let points = overview_points(data, start, end, max_bins, origin, step);
+                let samples = data.map(|data| data.samples.as_slice()).unwrap_or(&[]);
+                return Ok(hold_into_view(samples, start, points));
             }
         }
         let Some(data) = inner.signals.get(signal) else {
             return Ok(Vec::new());
         };
-        Ok(raw_plot_points(&data.samples, start, end, width))
+        Ok(hold_into_view(
+            &data.samples,
+            start,
+            raw_plot_points(&data.samples, start, end, width),
+        ))
     }
 
     pub fn overview_extent(&self, signal: &str) -> Result<Option<(f64, f64)>> {
@@ -227,9 +231,7 @@ impl SampleStore {
 }
 
 fn sample_order(left: (f64, f64), right: (f64, f64)) -> std::cmp::Ordering {
-    left.0
-        .total_cmp(&right.0)
-        .then(left.1.total_cmp(&right.1))
+    left.0.total_cmp(&right.0).then(left.1.total_cmp(&right.1))
 }
 
 fn same_sample(left: (f64, f64), right: (f64, f64)) -> bool {
@@ -422,6 +424,35 @@ fn first_in_range(samples: &[(f64, f64)], start: f64, end: f64) -> Option<(f64, 
     (lo < hi).then_some(samples[lo])
 }
 
+/// Keep the sample that is still held at the left edge of the view.
+///
+/// A zoomed window can sit between two frames. The step curve still has to
+/// start from the last frame at or before `start`, or the trace disappears.
+fn hold_into_view(
+    samples: &[(f64, f64)],
+    start: f64,
+    mut points: Vec<PlotPoint>,
+) -> Vec<PlotPoint> {
+    if points.first().is_some_and(|point| point.timestamp <= start) {
+        return points;
+    }
+    let index = lower_bound_ts(samples, start);
+    if index == 0 {
+        return points;
+    }
+    let (timestamp, value) = samples[index - 1];
+    points.insert(
+        0,
+        PlotPoint {
+            timestamp,
+            sample: value,
+            low: value,
+            high: value,
+        },
+    );
+    points
+}
+
 fn raw_plot_points(samples: &[(f64, f64)], start: f64, end: f64, width: f64) -> Vec<PlotPoint> {
     let lo = lower_bound_ts(samples, start);
     let hi = upper_bound_ts(samples, end);
@@ -479,7 +510,10 @@ fn overview_points(
     let mut bins: HashMap<i64, [f64; 4]> = HashMap::new();
     if let Some(data) = data {
         let overview = if level == 1 { &data.coarse } else { &data.fine };
-        for cell in overview.range(first_bucket..stop_bucket).map(|(_, cell)| cell) {
+        for cell in overview
+            .range(first_bucket..stop_bucket)
+            .map(|(_, cell)| cell)
+        {
             let plot_bucket = bin_index(cell.first_ts, start, width, max_bins);
             merge_bin(
                 &mut bins,
@@ -615,13 +649,23 @@ mod tests {
     }
 
     #[test]
+    fn zoomed_window_keeps_the_frame_held_from_before_it() {
+        let store = SampleStore::new();
+        store
+            .write_samples(&[("Speed".into(), 1.0, 4.0), ("Speed".into(), 5.0, 9.0)])
+            .unwrap();
+        let points = store.plot_points("Speed", 2.0, 3.0, 900).unwrap();
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].timestamp, 1.0);
+        assert_eq!(points[0].sample, 4.0);
+    }
+
+    #[test]
     fn cloned_store_shares_writes_across_threads() {
         let store = SampleStore::new();
         let writer = store.clone();
         let handle = std::thread::spawn(move || {
-            writer
-                .write_samples(&[("Speed".into(), 1.0, 4.0)])
-                .unwrap();
+            writer.write_samples(&[("Speed".into(), 1.0, 4.0)]).unwrap();
             writer.configure_overview(0.0, 10.0).unwrap();
         });
         handle.join().unwrap();

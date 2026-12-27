@@ -58,7 +58,6 @@ pub struct CaptureSession {
     cached_view: Option<TimeRange>,
     cached_samples: u64,
     pub series: Vec<SeriesSlice>,
-    pub overview: Vec<Sample>,
 }
 
 impl CaptureSession {
@@ -80,7 +79,6 @@ impl CaptureSession {
             cached_view: None,
             cached_samples: u64::MAX,
             series: Vec::new(),
-            overview: Vec::new(),
         }
     }
 
@@ -552,7 +550,6 @@ impl CaptureSession {
         }
         if self.needs_reimport() {
             self.series.clear();
-            self.overview.clear();
             return;
         }
         let keys = self.active_keys();
@@ -580,21 +577,6 @@ impl CaptureSession {
             });
         }
         self.series = series;
-        if let Some(domain) = self.domain() {
-            if let Some(key) = self.series.first().map(|series| series.key.clone()) {
-                let overview = self
-                    .store
-                    .plot_points(&key.storage_key(), domain.start, domain.end, 160)
-                    .unwrap_or_default();
-                self.overview = overview
-                    .into_iter()
-                    .map(|point| Sample {
-                        t: point.timestamp,
-                        value: point.sample,
-                    })
-                    .collect();
-            }
-        }
         self.cached_view = Some(view);
         self.cached_samples = generation;
     }
@@ -672,7 +654,6 @@ impl CaptureSession {
         self.loaded = None;
         self.store = SampleStore::new();
         self.series.clear();
-        self.overview.clear();
         self.cached_view = None;
         self.cached_samples = u64::MAX;
         self.note = "BLF 已变化，请重新导入".into();
