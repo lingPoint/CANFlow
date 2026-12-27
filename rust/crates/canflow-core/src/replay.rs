@@ -289,7 +289,7 @@ pub struct LoadedCapture {
 }
 
 impl LoadedCapture {
-    /// True while every source file still has the imported length and mtime.
+    /// True while every source file still matches the imported signature.
     pub fn still_current(&self) -> bool {
         self.files
             .iter()
@@ -298,21 +298,27 @@ impl LoadedCapture {
 
     /// Last `limit` frames across the imported files, then sorted by timestamp.
     ///
-    /// Matches [`blf::read_frame_tail`] without opening the BLF again.
+    /// Matches [`blf::read_frame_tail`] without opening the BLF again. Only the
+    /// tail itself is cloned, so a large capture does not walk every frame.
     pub fn frame_tail(&self, limit: usize) -> Vec<RecordedFrame> {
         if limit == 0 {
             return Vec::new();
         }
-        let mut tail = std::collections::VecDeque::with_capacity(limit);
-        for file in &self.files {
-            for frame in file.frames.iter() {
-                if tail.len() == limit {
-                    tail.pop_front();
-                }
-                tail.push_back(frame.clone());
+        let mut remaining = limit;
+        let mut slices = Vec::new();
+        for file in self.files.iter().rev() {
+            if remaining == 0 {
+                break;
             }
+            let take = remaining.min(file.frames.len());
+            if take == 0 {
+                continue;
+            }
+            slices.push(&file.frames[file.frames.len() - take..]);
+            remaining -= take;
         }
-        let mut frames: Vec<RecordedFrame> = tail.into();
+        slices.reverse();
+        let mut frames: Vec<RecordedFrame> = slices.into_iter().flatten().cloned().collect();
         frames.sort_by(|left, right| left.timestamp.total_cmp(&right.timestamp));
         frames
     }

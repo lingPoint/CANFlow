@@ -496,6 +496,11 @@ impl CaptureSession {
         {
             return;
         }
+        if self.needs_reimport() {
+            self.series.clear();
+            self.overview.clear();
+            return;
+        }
         self.ensure_reader();
         let Some(reader) = &self.reader else {
             self.series.clear();
@@ -577,9 +582,7 @@ impl CaptureSession {
         }
         self.cached_view = None;
         self.reader = None;
-        let _ = std::fs::remove_file(&self.store_path);
-        let _ = std::fs::remove_file(sidecar(&self.store_path, "-wal"));
-        let _ = std::fs::remove_file(sidecar(&self.store_path, "-shm"));
+        self.remove_store_files();
         if self.drop_stale_cache() {
             return;
         }
@@ -605,7 +608,7 @@ impl CaptureSession {
         self.cached_samples = 0;
     }
 
-    /// Drop cached frames when length or mtime no longer matches the import.
+    /// Drop cached frames when the imported file signature no longer matches.
     fn drop_stale_cache(&mut self) -> bool {
         let Some(loaded) = self.loaded.as_ref() else {
             return false;
@@ -621,12 +624,20 @@ impl CaptureSession {
         self.series.clear();
         self.overview.clear();
         self.cached_view = None;
+        self.cached_samples = u64::MAX;
+        self.remove_store_files();
         self.note = "BLF 已变化，请重新导入".into();
         true
     }
 
+    fn remove_store_files(&self) {
+        let _ = std::fs::remove_file(&self.store_path);
+        let _ = std::fs::remove_file(sidecar(&self.store_path, "-wal"));
+        let _ = std::fs::remove_file(sidecar(&self.store_path, "-shm"));
+    }
+
     fn ensure_reader(&mut self) {
-        if self.reader.is_some() || !self.store_path.is_file() {
+        if self.needs_reimport() || self.reader.is_some() || !self.store_path.is_file() {
             return;
         }
         self.reader = SampleStore::open(&self.store_path).ok();
@@ -677,9 +688,7 @@ impl Drop for CaptureSession {
         self.job.take();
         self.reader.take();
         self.loaded.take();
-        let _ = std::fs::remove_file(&self.store_path);
-        let _ = std::fs::remove_file(sidecar(&self.store_path, "-wal"));
-        let _ = std::fs::remove_file(sidecar(&self.store_path, "-shm"));
+        self.remove_store_files();
     }
 }
 

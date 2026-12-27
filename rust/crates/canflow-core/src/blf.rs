@@ -128,12 +128,15 @@ pub fn file_signature(path: &Path) -> Result<FileSignature> {
     file_signature_inner(path)
 }
 
-/// Cached frames stay valid while length and mtime still match.
+/// Cached frames stay valid while the file signature still matches.
 ///
-/// A missing file, or any other metadata error, is treated as a change.
+/// Length or mtime change is enough to drop the cache. On Unix the same
+/// check also sees ctime and inode, so a same-sized rewrite that restores
+/// mtime still requires re-import. A missing file, or any other metadata
+/// error, is treated as a change.
 pub fn signature_still_current(path: &Path, cached: FileSignature) -> bool {
     match file_signature(path) {
-        Ok(now) => now.len == cached.len && now.mtime_ns == cached.mtime_ns,
+        Ok(now) => now == cached,
         Err(_) => false,
     }
 }

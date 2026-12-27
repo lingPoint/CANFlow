@@ -103,13 +103,17 @@ fn decode_file(
     let mut written = 0_u64;
     let mut batch = Vec::new();
     for frame in frames {
+        if stop.load(Ordering::Relaxed) {
+            if !batch.is_empty() {
+                store.write_samples(&batch)?;
+                written += batch.len() as u64;
+            }
+            return Ok(written);
+        }
         if batch.len() >= 4_000 {
             store.write_samples(&batch)?;
             written += batch.len() as u64;
             batch.clear();
-            if stop.load(Ordering::Relaxed) {
-                return Ok(written);
-            }
         }
         for (key, value) in databases.decode(frame, signals) {
             batch.push((key.storage_key(), frame.timestamp, value));
