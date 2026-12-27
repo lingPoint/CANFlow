@@ -104,7 +104,7 @@ impl AnalysisWindow {
             playback,
             focused: 0,
             hidden: BTreeSet::new(),
-            show_band: true,
+            show_band: false,
             measure_armed: false,
             measures: [None, None],
             status: "离线回放。可从命令行打开：canflow --blf 记录.blf --dbc 0:数据库.dbc".into(),

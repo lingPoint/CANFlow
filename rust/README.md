@@ -2,7 +2,7 @@
 
 English: this directory is the GPUI desktop app. The formal Windows release is `canflow-rs-windows-x86_64.zip` (`canflow-rs.exe`). A `v*` tag must match the `canflow-app` version.
 
-当前正式发布是 GPUI 桌面版 **3.2.0**。版本写在 `crates/canflow-app/Cargo.toml`，Windows 版本资源由该版本生成。`v*` 标签必须等于这个版本。
+当前正式发布是 GPUI 桌面版 **3.3.0**。版本写在 `crates/canflow-app/Cargo.toml`，Windows 版本资源由该版本生成。`v*` 标签必须等于这个版本。
 
 许可与仓库其余部分相同：[PolyForm Noncommercial 1.0.0](../LICENSE.md)。仅限非商业用途。
 
@@ -54,7 +54,7 @@ cargo run -p canflow-app -- --version
   - 左侧信号列表用 Checkbox 控制轨道是否显示
   - 每条可见轨道一条 `LineChart.step_after`，空档切开后留空
   - 悬停提示按光标时刻列出所有勾选“显示”的信号及其阶梯值
-  - 最小–最大打开时再叠一层不接收指针的低值和高值折线
+  - 最小–最大默认关闭；打开时再叠一层不接收指针的低值和高值折线
   - 轨道外层处理拖动和滚轮，改时间窗后再把点交给图表
   - 下方用范围 Slider 调整可见时间范围
   - 放大后的曲线带上视野左侧仍在保持的采样，时间窗最小到 1 毫秒
@@ -101,7 +101,7 @@ CI 只有这两条 Windows 流程，都跑在 `windows-latest` 上。
 
 - 预览包是 [`.github/workflows/build-rust-windows.yml`](../.github/workflows/build-rust-windows.yml)。改动 `rust/`、上述脚本或这个 workflow 的 pull request，以及推到 `main` 的同类提交，会编译并上传工件 `canflow-rs-windows-x86_64-<完整 SHA>`。Pull request 只上传工件，不创建 GitHub Release。
 - 推到 `main`，或在 Actions 里手动运行 **Build Rust Windows package**（`workflow_dispatch`），还会发布预发布版本。标签是 `canflow-rs-<完整 SHA>`，标题是 `CANFlow GPUI preview <短 SHA>`，标记为 prerelease，并且 `--latest=false`。这些预发布可以随后用匹配的 `v*` 标签做成正式 GPUI 发布。
-- 正式发布是 [`.github/workflows/release-gpui-windows.yml`](../.github/workflows/release-gpui-windows.yml)。推送 `v*` 标签时，标签必须等于 `canflow-app` 的版本（当前 `v3.2.0`），然后把同一份 `canflow-rs-windows-x86_64.zip` 发布为 latest。发布说明是 `docs/releases/<版本>.md`。
+- 正式发布是 [`.github/workflows/release-gpui-windows.yml`](../.github/workflows/release-gpui-windows.yml)。推送 `v*` 标签时，标签必须等于 `canflow-app` 的版本（当前 `v3.3.0`），然后把同一份 `canflow-rs-windows-x86_64.zip` 发布为 latest。发布说明是 `docs/releases/<版本>.md`。
 
 手动触发预览：打开仓库的 Actions → **Build Rust Windows package** → Run workflow，选中要构建的分支。跑完后，该次运行的 Artifacts 里有 zip；除 pull request 事件外，同一提交还会出现在 Releases 的预发布列表中。
 
