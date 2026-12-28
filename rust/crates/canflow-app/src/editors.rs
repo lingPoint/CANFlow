@@ -15,7 +15,6 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputEvent, InputState},
     list::{List, ListDelegate, ListItem, ListState},
-    scroll::ScrollableElement as _,
     select::{Select, SelectEvent, SelectState},
     table::{Table, TableBody, TableCell, TableHead, TableHeader, TableRow},
     tooltip::Tooltip,
@@ -612,10 +611,10 @@ fn mapping_dialog(
         }
         recent_col = recent_col.child(
             recent_list
-                .max_h(px(120.0))
+                .id("recent-dbc-list")
+                .max_h(px(150.0))
                 .flex_shrink_0()
-                .overflow_y_scrollbar()
-                .id("recent-dbc-list"),
+                .overflow_y_scroll(),
         );
     }
     let view_add = view.clone();
@@ -646,9 +645,11 @@ fn mapping_dialog(
                 )
                 .child(
                     v_flex()
+                        .id("dbc-table-scroll")
                         .w_full()
                         .max_h(px(280.0))
                         .flex_shrink_0()
+                        .overflow_y_scroll()
                         .child(
                             Table::new()
                                 .id("dbc-table")
@@ -669,9 +670,7 @@ fn mapping_dialog(
                                     ),
                                 )
                                 .child(body),
-                        )
-                        .overflow_y_scrollbar()
-                        .id("dbc-table-scroll"),
+                        ),
                 )
                 .child(
                     h_flex()
