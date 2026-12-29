@@ -1,6 +1,6 @@
 ![CANFlow Logo](img/canflow-logo.svg)
 
-# CANFlow v3.3.0
+# CANFlow v3.3.1
 
 CANFlow 是 Windows 桌面 CAN / CAN FD 离线分析工具。多份记录可在独立窗口中对照，多段 BLF 可在同一窗口串联回放；录制工具继续采集时，也可以回看已保存的历史文件。
 
@@ -29,7 +29,7 @@ CANFlow 是 Windows 桌面 CAN / CAN FD 离线分析工具。多份记录可在�
 
 ## 启动
 
-从 [Releases](https://github.com/lingPoint/CANFlow/releases) 下载 `canflow-rs-windows-x86_64.zip`，解压后运行 `canflow-rs.exe`。版本标签必须等于应用版本（当前为 `v3.3.0`），并发布该 zip 为 latest。推到 `main` 的构建仍是预发布，标签为 `canflow-rs-<提交>`。压缩包不包含 BLF 或 DBC 文件，请自行选择本地记录和配置。窗口操作见 [rust/README.md](rust/README.md)。
+从 [Releases](https://github.com/lingPoint/CANFlow/releases) 下载 `canflow-rs-windows-x86_64.zip`，解压后运行 `canflow-rs.exe`。版本标签必须等于应用版本（当前为 `v3.3.1`），并发布该 zip 为 latest。推到 `main` 的构建仍是预发布，标签为 `canflow-rs-<提交>`。压缩包不包含 BLF 或 DBC 文件，请自行选择本地记录和配置。窗口操作见 [rust/README.md](rust/README.md)。
 
 也可以在已有控制台里运行：
 
@@ -66,7 +66,7 @@ CANFlow 源码公开，按 [PolyForm Noncommercial License 1.0.0](LICENSE.md) �
 
 ## GPUI 桌面版
 
-当前正式发布是 GPUI 桌面版 **3.3.0**。`rust/` 是该应用的 Cargo 工作区，说明见 [rust/README.md](rust/README.md)。
+当前正式发布是 GPUI 桌面版 **3.3.1**。`rust/` 是该应用的 Cargo 工作区，说明见 [rust/README.md](rust/README.md)。
 
-Windows 包走单独的 workflow。工件、预发布标签 `canflow-rs-<提交>` 和正式标签 `v3.3.0` 发布的都是 `canflow-rs-windows-x86_64.zip`（`canflow-rs.exe`）。
+Windows 包走单独的 workflow。工件、预发布标签 `canflow-rs-<提交>` 和正式标签 `v3.3.1` 发布的都是 `canflow-rs-windows-x86_64.zip`（`canflow-rs.exe`）。
 

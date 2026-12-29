@@ -17,11 +17,13 @@ use gpui_kit::component::{
     list::{List, ListDelegate, ListItem, ListState},
     select::{Select, SelectEvent, SelectState},
     table::{Table, TableBody, TableCell, TableHead, TableHeader, TableRow},
+    tooltip::Tooltip,
     v_flex, ActiveTheme as _, IndexPath, Sizable as _, WindowExt as _,
 };
 use gpui_kit::{
-    div, prelude::*, px, App, Context, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, Styled, Subscription, Task, WeakEntity, Window,
+    div, prelude::*, px, App, Context, Div, Entity, Hsla, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Pixels, SharedString, Stateful, Styled, Subscription, Task,
+    WeakEntity, Window,
 };
 
 use crate::view::AnalysisWindow;
@@ -475,6 +477,47 @@ impl AnalysisWindow {
     }
 }
 
+const CHANNEL_COLUMN: Pixels = px(100.0);
+const MATCH_COLUMN: Pixels = px(160.0);
+
+/// A column of the DBC table that keeps its width on every row.
+fn fixed_column<T: Styled>(cell: T, width: Pixels) -> T {
+    cell.w(width).min_w(width).flex_none().overflow_hidden()
+}
+
+/// The DBC column takes the width left between the fixed columns.
+fn flexible_column<T: Styled>(cell: T) -> T {
+    cell.flex_1().min_w_0().overflow_hidden()
+}
+
+fn single_line(text: String) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .truncate()
+        .child(text)
+}
+
+fn path_line(path: String) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis_middle()
+        .child(path)
+}
+
+fn path_tooltip(path: String) -> impl Fn(&mut Window, &mut App) -> gpui_kit::AnyView + 'static {
+    move |window, cx| {
+        Tooltip::new(path.clone())
+            .max_w(px(560.0))
+            .build(window, cx)
+    }
+}
+
 fn mapping_dialog(
     dialog: Dialog,
     view: &WeakEntity<AnalysisWindow>,
@@ -503,43 +546,48 @@ fn mapping_dialog(
         body = body.child(
             TableRow::new()
                 .id(("dbc-row", channel as usize))
+                .flex_shrink_0()
                 .when(on, |this| this.bg(accent))
-                .child(TableCell::new().w(px(118.0)).child(click_label(
-                    ("dbc-ch", channel as usize),
-                    label,
+                .child(
+                    fixed_column(TableCell::new(), CHANNEL_COLUMN).child(click_label(
+                        ("dbc-ch", channel as usize),
+                        label,
+                        channel,
+                        view.clone(),
+                    )),
+                )
+                .child(flexible_column(TableCell::new()).child(dbc_label(
+                    row.dbc_label,
+                    row.dbc_tip,
+                    muted,
                     channel,
                     view.clone(),
                 )))
-                .child(TableCell::new().child(click_label(
-                    ("dbc-file", channel as usize),
-                    if row.dbc_tip.is_empty() {
-                        row.dbc_label.clone()
-                    } else {
-                        format!("{}\n{}", row.dbc_label, row.dbc_tip)
-                    },
-                    channel,
-                    view.clone(),
-                )))
-                .child(TableCell::new().w(px(150.0)).child(click_label(
-                    ("dbc-match", channel as usize),
-                    row.match_text,
-                    channel,
-                    view,
-                ))),
+                .child(
+                    fixed_column(TableCell::new(), MATCH_COLUMN).child(click_label(
+                        ("dbc-match", channel as usize),
+                        row.match_text,
+                        channel,
+                        view,
+                    )),
+                ),
         );
     }
-    let mut recent_col = v_flex().gap(px(4.0));
+    let mut recent_col = v_flex().w_full().flex_shrink_0().gap(px(4.0));
     if recent.is_empty() {
         recent_col = recent_col.child(div().text_sm().text_color(muted).child("最近 DBC：暂无"));
     } else {
         recent_col = recent_col.child(div().text_sm().text_color(muted).child("最近 DBC"));
+        let mut recent_list = v_flex().w_full().gap(px(2.0));
         for (index, path) in recent.into_iter().enumerate() {
             let exists = path.is_file();
             let shown = path.display().to_string();
             let view = view.clone();
-            recent_col = recent_col.child(
+            recent_list = recent_list.child(
                 div()
                     .id(("recent-dbc", index))
+                    .w_full()
+                    .flex_shrink_0()
                     .px(px(8.0))
                     .py(px(4.0))
                     .rounded(cx.theme().radius)
@@ -550,7 +598,8 @@ fn mapping_dialog(
                         muted
                     })
                     .cursor_pointer()
-                    .child(shown)
+                    .child(path_line(shown.clone()))
+                    .tooltip(path_tooltip(shown))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             assign_recent(this, index);
@@ -560,6 +609,13 @@ fn mapping_dialog(
                     }),
             );
         }
+        recent_col = recent_col.child(
+            recent_list
+                .id("recent-dbc-list")
+                .max_h(px(150.0))
+                .flex_shrink_0()
+                .overflow_y_scroll(),
+        );
     }
     let view_add = view.clone();
     let view_assign = view.clone();
@@ -572,35 +628,53 @@ fn mapping_dialog(
         .keyboard(true)
         .child(
             v_flex()
+                .w_full()
+                .flex_shrink_0()
                 .gap(px(8.0))
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_sm()
                         .text_color(muted)
                         .child("为当前分析窗口的 CAN 通道指定 DBC；未配置的通道仍可查看原始报文。"),
                 )
                 .child(
-                    div().text_xs().text_color(muted).child(
+                    div().flex_shrink_0().text_xs().text_color(muted).child(
                         "按当前 BLF 中不同报文 ID 统计，区分标准帧和扩展帧；匹配率不能证明信号值解析正确。",
                     ),
                 )
                 .child(
-                    div().max_h(px(220.0)).child(
-                        Table::new()
-                            .small()
-                            .child(
-                                TableHeader::new().child(
-                                    TableRow::new()
-                                        .child(TableHead::new().w(px(118.0)).child("通道"))
-                                        .child(TableHead::new().child("DBC"))
-                                        .child(TableHead::new().w(px(150.0)).child("报文匹配率")),
-                                ),
-                            )
-                            .child(body),
-                    ),
+                    v_flex()
+                        .id("dbc-table-scroll")
+                        .w_full()
+                        .max_h(px(280.0))
+                        .flex_shrink_0()
+                        .overflow_y_scroll()
+                        .child(
+                            Table::new()
+                                .id("dbc-table")
+                                .small()
+                                .flex_shrink_0()
+                                .child(
+                                    TableHeader::new().child(
+                                        TableRow::new()
+                                            .child(
+                                                fixed_column(TableHead::new(), CHANNEL_COLUMN)
+                                                    .child("通道"),
+                                            )
+                                            .child(flexible_column(TableHead::new()).child("DBC"))
+                                            .child(
+                                                fixed_column(TableHead::new(), MATCH_COLUMN)
+                                                    .child("报文匹配率"),
+                                            ),
+                                    ),
+                                )
+                                .child(body),
+                        ),
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .gap(px(6.0))
                         .child(Button::new("add-channel").small().label("新增通道").on_click(
                             move |_, window, cx| {
@@ -645,22 +719,46 @@ fn mapping_dialog(
         )
 }
 
+fn select_channel_area(
+    id: impl Into<gpui_kit::ElementId>,
+    channel: u16,
+    view: WeakEntity<AnalysisWindow>,
+) -> Stateful<Div> {
+    v_flex()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            let _ = view.update(cx, |this, cx| {
+                this.dialogs.selected_channel = Some(channel);
+                cx.notify();
+            });
+        })
+}
+
 fn click_label(
     id: impl Into<gpui_kit::ElementId>,
     text: String,
     channel: u16,
     view: WeakEntity<AnalysisWindow>,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .w_full()
-        .cursor_pointer()
-        .child(text)
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-            let _ = view.update(cx, |this, cx| {
-                this.dialogs.selected_channel = Some(channel);
-                cx.notify();
-            });
+    select_channel_area(id, channel, view).child(single_line(text))
+}
+
+fn dbc_label(
+    name: String,
+    path: String,
+    muted: Hsla,
+    channel: u16,
+    view: WeakEntity<AnalysisWindow>,
+) -> impl IntoElement {
+    select_channel_area(("dbc-file", channel as usize), channel, view)
+        .child(single_line(name))
+        .when(!path.is_empty(), |this| {
+            this.child(path_line(path.clone()).text_xs().text_color(muted))
+                .tooltip(path_tooltip(path))
         })
 }
 
