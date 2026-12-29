@@ -87,6 +87,6 @@ mod tests {
     fn version_flag_reports_package_version() {
         assert_eq!(parse(["--version".into()]).unwrap_err(), version());
         assert_eq!(version(), format!("canflow {}", env!("CARGO_PKG_VERSION")));
-        assert_eq!(env!("CARGO_PKG_VERSION"), "3.3.0");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "3.3.1");
     }
 }
